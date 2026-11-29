@@ -1,5 +1,7 @@
 import json
+from collections import Counter
 import torch
+import torch.nn.functional as F
 from torch.utils.data import Dataset, DataLoader
 from pathlib import Path
 from item_encoder import MODEL_NAME
@@ -101,6 +103,74 @@ class RoomDataset(Dataset):
                 )
             self.room_type_embeddings = {room_type: emb.cpu() for emb, room_type in zip(embeddings, type_texts)}
 
+    def reduce_catalog(
+        self,
+        num_items: int,
+        id_mapping: dict[int, int] = None,
+        reference_rooms: list[dict] = None,
+    ) -> dict[int, int]:
+        """Reduces the catalog to the `num_items` most popular items and replaces removed
+        items in every room with their closest kept item in cosine embedding space.
+
+        Args:
+            num_items (int): Target number of unique items to keep in the catalog.
+            id_mapping (dict, optional): Precomputed {old_item_id: kept_item_id} mapping
+                (e.g., returned by `train_dataset.reduce_catalog(num_items)`) so val/test
+                splits use the exact same reduced catalog and replacements.
+            reference_rooms (list[dict], optional): Rooms used to count item popularity
+                when `id_mapping` is None (defaults to `self.rooms`).
+
+        Returns:
+            dict[int, int]: The {original_item_id: kept_item_id} mapping applied.
+        """
+        if num_items < 1:
+            raise ValueError("num_items must be at least 1")
+
+        if id_mapping is None:
+            all_ids = sorted(self.item_embeddings.keys())
+            if num_items >= len(all_ids):
+                return {iid: iid for iid in all_ids}
+
+            source_rooms = reference_rooms if reference_rooms is not None else self.rooms
+            counts = Counter(iid for room in source_rooms for iid in room["item_ids"])
+            sorted_by_pop = sorted(all_ids, key=lambda iid: (-counts.get(iid, 0), iid))
+
+            kept_ids = sorted_by_pop[:num_items]
+            removed_ids = sorted_by_pop[num_items:]
+
+            kept_mat = F.normalize(
+                torch.stack([self.item_embeddings[iid] for iid in kept_ids]).float(),
+                p=2,
+                dim=-1,
+            )
+            rem_mat = F.normalize(
+                torch.stack([self.item_embeddings[iid] for iid in removed_ids]).float(),
+                p=2,
+                dim=-1,
+            )
+
+            # Chunked similarity search to keep peak memory small on large catalogs
+            best_kept_indices = []
+            chunk_size = 2048
+            for start in range(0, rem_mat.size(0), chunk_size):
+                sims = torch.matmul(rem_mat[start : start + chunk_size], kept_mat.T)
+                best_kept_indices.append(torch.argmax(sims, dim=-1).tolist())
+
+            id_mapping = {iid: iid for iid in kept_ids}
+            for rem_id, best_idx in zip(
+                removed_ids, [idx for chunk in best_kept_indices for idx in chunk]
+            ):
+                id_mapping[rem_id] = kept_ids[best_idx]
+
+        kept_set = set(id_mapping.values())
+        self.rooms = [
+            {**room, "item_ids": [id_mapping.get(iid, iid) for iid in room["item_ids"]]}
+            for room in self.rooms
+        ]
+        self.item_embeddings = {
+            iid: emb for iid, emb in self.item_embeddings.items() if iid in kept_set
+        }
+        return id_mapping
 
     def __len__(self):
         return len(self.rooms)

@@ -30,8 +30,9 @@ class FurnitureEmbeddingPredictor(nn.Module):
         nhead=4,
         num_layers=3,
         num_candidates=3,
-        dropout = 0.05,
-        device=None
+        dropout=0.05,
+        catalog_embeddings: dict[int, torch.Tensor] = None,
+        device=None,
     ):
         super().__init__()
         self.embed_dim = embed_dim
@@ -39,6 +40,23 @@ class FurnitureEmbeddingPredictor(nn.Module):
         self.device = device if device is not None else 'cuda' if torch.cuda.is_available() else 'mps' if torch.backends.mps.is_available() else 'cpu'
         print(f"Loaded instance on device: {self.device} with {self.num_candidates} candidate head(s)")
         self.to(self.device)
+
+        # Optional learnable per-item residual embeddings (initialized to 0)
+        if catalog_embeddings is not None:
+            sorted_ids = sorted(int(iid) for iid in catalog_embeddings.keys())
+            self.register_buffer(
+                "sorted_item_ids",
+                torch.tensor(sorted_ids, dtype=torch.long, device=self.device),
+            )
+            base_mat = F.normalize(
+                torch.stack([catalog_embeddings[iid] for iid in sorted_ids]).float().to(self.device),
+                p=2,
+                dim=-1,
+            )
+            self.register_buffer("catalog_base", base_mat)
+            self.item_residuals = nn.Parameter(torch.zeros_like(base_mat))
+        else:
+            self.item_residuals = None
 
         # Trainable representation for the masked slot
         self.mask_token = nn.Parameter(torch.randn(1, 1, embed_dim, device=self.device))
@@ -69,7 +87,22 @@ class FurnitureEmbeddingPredictor(nn.Module):
             nn.Linear(max(hid_dim // 2, num_candidates), num_candidates, device=self.device),
         )
 
-    def forward(self, x, valid_mask, mask_index, return_confidence=False):
+    def get_adapted_catalog(self) -> torch.Tensor:
+        """Returns L2-normalized catalog embeddings with learned per-item residuals."""
+        if self.item_residuals is None:
+            raise ValueError("Item residuals are not enabled; pass catalog_embeddings to __init__.")
+        return F.normalize(self.catalog_base + self.item_residuals, p=2, dim=-1)
+
+    def _lookup_catalog_indices(self, item_ids: torch.Tensor):
+        """Vectorized lookup of integer item_ids against self.sorted_item_ids."""
+        pos = torch.searchsorted(self.sorted_item_ids, item_ids.clamp(min=0))
+        clamped_pos = pos.clamp(max=self.sorted_item_ids.size(0) - 1)
+        matched = (item_ids >= 0) & (pos < self.sorted_item_ids.size(0)) & (
+            self.sorted_item_ids[clamped_pos] == item_ids
+        )
+        return clamped_pos, matched
+
+    def forward(self, x, valid_mask, mask_index, return_confidence=False, item_ids=None):
         """Does inference for a batch of room sets with already embedded furniture/label vectors.
         
         Args:
@@ -77,6 +110,7 @@ class FurnitureEmbeddingPredictor(nn.Module):
             valid_mask (torch.Tensor): Bool tensor of shape (batch_size, seq_len), True for real items.
             mask_index (int or torch.Tensor): The index of the furniture item to be masked in each sample.
             return_confidence (bool): If True, returns (preds, conf_logits).
+            item_ids (torch.Tensor, optional): Item IDs of shape (batch_size, seq_len) for residual lookup.
 
         Returns:
             torch.Tensor or tuple:
@@ -92,6 +126,13 @@ class FurnitureEmbeddingPredictor(nn.Module):
 
         batch_indices = torch.arange(batch_size, device=x.device)
         x = x.clone()
+
+        if self.item_residuals is not None and item_ids is not None:
+            item_ids_dev = item_ids.to(x.device)
+            cat_idx, matched = self._lookup_catalog_indices(item_ids_dev)
+            if matched.any():
+                adapted_cat = self.get_adapted_catalog().to(x.device)
+                x[matched] = adapted_cat[cat_idx[matched]]
 
         # Replace one item in each room with MASK
         x[batch_indices, mask_index, :] = self.mask_token[0, 0, :]
@@ -132,29 +173,49 @@ class FurnitureEmbeddingPredictor(nn.Module):
         loss_type="infonce",
         temperature=0.07,
         conf_weight=0.2,
+        catalog_embeddings: dict[int, torch.Tensor] = None,
+        residual_reg: float = 0.1,
     ):
-        """Trains the transformer using in-batch contrastive / InfoNCE loss or pairwise cosine similarity,
+        """Trains the transformer using in-batch InfoNCE, full-catalog InfoNCE, or cosine loss,
         with Winner-Take-All multi-head training and confidence prediction.
 
         Args:
-            train_loader: DataLoader yielding batches of dicts with 'x' and 'valid_mask'.
+            train_loader: DataLoader yielding batches of dicts with 'x', 'valid_mask', and (for full_infonce) 'item_ids'.
             val_loader: Optional validation DataLoader.
-            train_with_labels: Decides whether to insert the room label as the first item in the rooms for training transformer.
+            labeled_data (bool): Whether slot 0 is a room-type label token (excluded from masking).
             epochs (int): Number of training epochs.
             debug_prints (bool): If True, prints batch-level losses.
             lr (float): Learning rate for AdamW optimizer.
             live_plot (bool): If True, displays a live updating matplotlib chart of batch loss during training.
             plot_every (int): Frequency (in batches) at which the live chart updates.
-            loss_type (str): Loss function to use: 'infonce' (in-batch contrastive, default) or 'cosine'.
+            loss_type (str): 'infonce' (in-batch), 'full_infonce' (entire catalog), or 'cosine'.
             temperature (float): Temperature parameter for InfoNCE scaling (default: 0.07).
             conf_weight (float): Weight multiplier for the confidence head cross-entropy loss (default: 0.2).
+            catalog_embeddings (dict): Mapping {item_id: Tensor(embed_dim)} required when loss_type='full_infonce'.
         """
 
         print(f"Training with device: {self.device} (loss: {loss_type}, temp: {temperature}, heads: {self.num_candidates})")
         self.to(self.device)
 
+        if loss_type not in ("infonce", "full_infonce", "cosine"):
+            raise ValueError(f"Unknown loss_type: {loss_type}. Choose 'infonce', 'full_infonce', or 'cosine'.")
+
+        catalog_norm = None
+        id_to_catalog_idx = None
+        if loss_type == "full_infonce" and self.item_residuals is None:
+            if catalog_embeddings is None:
+                raise ValueError(
+                    "catalog_embeddings must be provided in fit() or __init__() when loss_type='full_infonce'"
+                )
+            catalog_item_ids = list(catalog_embeddings.keys())
+            id_to_catalog_idx = {int(iid): idx for idx, iid in enumerate(catalog_item_ids)}
+            catalog_norm = F.normalize(
+                torch.stack([catalog_embeddings[iid] for iid in catalog_item_ids]).float().to(self.device),
+                p=2,
+                dim=-1,
+            )
+
         optimizer = torch.optim.AdamW(self.parameters(), lr=lr)
-        cos_loss = torch.nn.CosineEmbeddingLoss() if loss_type == "cosine" else None
 
         # logging
         train_batch_losses = []
@@ -164,7 +225,12 @@ class FurnitureEmbeddingPredictor(nn.Module):
         val_accs = []
         val_batch_indices = []
 
-        loss_label = "InfoNCE Loss" if loss_type == "infonce" else "Cosine Loss"
+        loss_labels = {
+            "infonce": "InfoNCE Loss",
+            "full_infonce": "Full-Catalog InfoNCE",
+            "cosine": "Cosine Loss",
+        }
+        loss_label = loss_labels[loss_type]
 
         # Setup live plotting if requested
         is_notebook = False
@@ -332,6 +398,54 @@ class FurnitureEmbeddingPredictor(nn.Module):
                 except Exception:
                     pass
 
+        def _compute_loss_and_acc(
+            winning_preds: torch.Tensor,
+            head_sims: torch.Tensor,
+            winner_idx: torch.Tensor,
+            true_norm: torch.Tensor,
+            conf_logits: torch.Tensor,
+            batch_dict: dict,
+            m_idx: torch.Tensor,
+        ):
+            b_size = winning_preds.size(0)
+            b_indices = torch.arange(b_size, device=self.device)
+
+            if loss_type == "infonce":
+                sim_matrix = torch.matmul(winning_preds, true_norm.T) / temperature
+                targets = b_indices
+                embed_loss = F.cross_entropy(sim_matrix, targets)
+                acc = (sim_matrix.argmax(dim=-1) == targets).float().mean().item()
+            elif loss_type == "full_infonce":
+                if "item_ids" not in batch_dict:
+                    raise KeyError("Batch must contain 'item_ids' when using loss_type='full_infonce'.")
+                if self.item_residuals is not None:
+                    active_catalog = self.get_adapted_catalog()
+                    target_ids = batch_dict["item_ids"][b_indices.cpu(), m_idx.cpu()].to(self.device)
+                    targets, _ = self._lookup_catalog_indices(target_ids)
+                    sim_matrix = torch.matmul(winning_preds, active_catalog.T) / temperature
+                else:
+                    target_item_ids = batch_dict["item_ids"][b_indices.cpu(), m_idx.cpu()].tolist()
+                    targets = torch.tensor(
+                        [id_to_catalog_idx[int(iid)] for iid in target_item_ids],
+                        dtype=torch.long,
+                        device=self.device,
+                    )
+                    sim_matrix = torch.matmul(winning_preds, catalog_norm.T) / temperature
+                embed_loss = F.cross_entropy(sim_matrix, targets)
+                acc = (sim_matrix.argmax(dim=-1) == targets).float().mean().item()
+            else:  # "cosine"
+                embed_loss = (1.0 - head_sims[b_indices, winner_idx]).mean()
+                sim_matrix = torch.matmul(winning_preds, true_norm.T)
+                acc = (sim_matrix.argmax(dim=-1) == b_indices).float().mean().item()
+
+            if self.num_candidates > 1:
+                conf_loss = F.cross_entropy(conf_logits, winner_idx)
+                total_loss = embed_loss + conf_weight * conf_loss
+            else:
+                total_loss = embed_loss
+
+            return total_loss, acc
+
         pbar = tqdm.tqdm(range(epochs))
 
         try:
@@ -366,39 +480,35 @@ class FurnitureEmbeddingPredictor(nn.Module):
                     mask_idx = torch.multinomial(mask_probs,1).squeeze(1)
 
                     # Save the true furniture embedding before masking.
-                    true = x[batch_indices, mask_idx,:]
+                    true = x[batch_indices, mask_idx, :]
+                    item_ids_batch = batch.get("item_ids")
 
                     optimizer.zero_grad()
 
                     # Forward pass returning candidate predictions and confidence logits
-                    preds, conf_logits = self.forward(x, valid_mask, mask_idx, return_confidence=True)
-                    true_norm = F.normalize(true, p=2, dim=-1)
+                    preds, conf_logits = self.forward(
+                        x, valid_mask, mask_idx, return_confidence=True, item_ids=item_ids_batch
+                    )
+                    if self.item_residuals is not None and item_ids_batch is not None:
+                        target_ids = item_ids_batch[batch_indices.cpu(), mask_idx.cpu()].to(self.device)
+                        cat_idx, matched = self._lookup_catalog_indices(target_ids)
+                        true_norm = F.normalize(true, p=2, dim=-1)
+                        if matched.any():
+                            true_norm = true_norm.clone()
+                            true_norm[matched] = self.get_adapted_catalog()[cat_idx[matched]]
+                    else:
+                        true_norm = F.normalize(true, p=2, dim=-1)
 
                     # Winner-Take-All: determine which candidate head is closest to the ground truth
                     head_sims = torch.sum(preds * true_norm.unsqueeze(1), dim=-1)  # shape: [batch_size, num_candidates]
                     winner_idx = torch.argmax(head_sims, dim=-1)                    # shape: [batch_size]
                     winning_preds = preds[batch_indices, winner_idx, :]            # shape: [batch_size, embed_dim]
 
-                    if loss_type == "infonce":
-                        # In-batch contrastive / InfoNCE loss on the winning candidate
-                        sim_matrix = torch.matmul(winning_preds, true_norm.T) / temperature
-                        targets = torch.arange(batch_size, device=self.device)
-                        embed_loss = F.cross_entropy(sim_matrix, targets)
-                        batch_acc = (sim_matrix.argmax(dim=-1) == targets).float().mean().item()
-                    elif loss_type == "cosine":
-                        embed_loss = (1.0 - head_sims[batch_indices, winner_idx]).mean()
-                        sim_matrix = torch.matmul(winning_preds, true_norm.T)
-                        batch_acc = (sim_matrix.argmax(dim=-1) == torch.arange(batch_size, device=self.device)).float().mean().item()
-                        #batch_acc = (head_sims[batch_indices, winner_idx] > 0.5).float().mean().item()
-                    else:
-                        raise ValueError(f"Unknown loss_type: {loss_type}. Choose 'infonce' or 'cosine'.")
-
-                    # Confidence loss: train the certainty head to predict which candidate won
-                    if self.num_candidates > 1:
-                        conf_loss = F.cross_entropy(conf_logits, winner_idx)
-                        loss = embed_loss + conf_weight * conf_loss
-                    else:
-                        loss = embed_loss
+                    loss, batch_acc = _compute_loss_and_acc(
+                        winning_preds, head_sims, winner_idx, true_norm, conf_logits, batch, mask_idx
+                    )
+                    if self.item_residuals is not None and residual_reg > 0.0:
+                        loss = loss + residual_reg * (self.item_residuals ** 2).sum(dim=-1).mean()
 
                     loss.backward()
                     optimizer.step()
@@ -446,31 +556,33 @@ class FurnitureEmbeddingPredictor(nn.Module):
 
                             mask_idx_val = torch.multinomial(mask_probs_val, 1, generator=val_rng).squeeze(1)
                             true_val = x_val[b_indices_val, mask_idx_val, :]
-                            true_val_norm = F.normalize(true_val, p=2, dim=-1)
+                            item_ids_val = val_batch.get("item_ids")
 
                             preds_val, conf_logits_val = self.forward(
-                                x_val, valid_mask_val, mask_idx_val, return_confidence=True
+                                x_val, valid_mask_val, mask_idx_val, return_confidence=True, item_ids=item_ids_val
                             )
+                            if self.item_residuals is not None and item_ids_val is not None:
+                                target_ids_val = item_ids_val[b_indices_val.cpu(), mask_idx_val.cpu()].to(self.device)
+                                cat_idx_val, matched_val = self._lookup_catalog_indices(target_ids_val)
+                                true_val_norm = F.normalize(true_val, p=2, dim=-1)
+                                if matched_val.any():
+                                    true_val_norm = true_val_norm.clone()
+                                    true_val_norm[matched_val] = self.get_adapted_catalog()[cat_idx_val[matched_val]]
+                            else:
+                                true_val_norm = F.normalize(true_val, p=2, dim=-1)
                             head_sims_val = torch.sum(preds_val * true_val_norm.unsqueeze(1), dim=-1)
                             winner_idx_val = torch.argmax(head_sims_val, dim=-1)
                             winning_preds_val = preds_val[b_indices_val, winner_idx_val, :]
 
-                            targets_val = torch.arange(b_size_val, device=self.device)
-                            if loss_type == "infonce":
-                                sim_mat_val = torch.matmul(winning_preds_val, true_val_norm.T) / temperature
-                                e_loss_val = F.cross_entropy(sim_mat_val, targets_val)
-                                b_acc_val = (sim_mat_val.argmax(dim=-1) == targets_val).float().mean().item()
-                            else:
-                                e_loss_val = (1.0 - head_sims_val[b_indices_val, winner_idx_val]).mean()
-                                #b_acc_val = (head_sims_val[b_indices_val, winner_idx_val] > 0.5).float().mean().item()
-                                sim_matrix = torch.matmul(winning_preds, true_norm.T)
-                                b_acc_val = (sim_matrix.argmax(dim=-1) == torch.arange(batch_size, device=self.device)).float().mean().item()
-
-                            if self.num_candidates > 1:
-                                c_loss_val = F.cross_entropy(conf_logits_val, winner_idx_val)
-                                b_loss_val = e_loss_val + conf_weight * c_loss_val
-                            else:
-                                b_loss_val = e_loss_val
+                            b_loss_val, b_acc_val = _compute_loss_and_acc(
+                                winning_preds_val,
+                                head_sims_val,
+                                winner_idx_val,
+                                true_val_norm,
+                                conf_logits_val,
+                                val_batch,
+                                mask_idx_val,
+                            )
 
                             total_val_loss += b_loss_val.item()
                             total_val_acc += b_acc_val
@@ -571,6 +683,18 @@ class TransformerEvaluator:
 
         if self.item_descriptions is not None:
             self.desc_to_emb = {desc: emb for desc, emb in zip(self.item_descriptions, self.catalog_matrix)}
+
+        # If the model learned per-item residual embeddings, apply them to catalog & lookup
+        if getattr(self.model, "item_residuals", None) is not None:
+            adapted_cat = self.model.get_adapted_catalog().detach().cpu()
+            adapted_map = {
+                int(iid): adapted_cat[idx]
+                for idx, iid in enumerate(self.model.sorted_item_ids.cpu().tolist())
+            }
+            for iid, emb in adapted_map.items():
+                if iid in self.id_to_emb:
+                    self.id_to_emb[iid] = emb
+            self.catalog_matrix = torch.stack([self.id_to_emb[iid] for iid in self.item_ids])
 
         # Pre-normalize catalog matrix once for fast cosine similarity dot products
         self.catalog_norm = F.normalize(self.catalog_matrix, p=2, dim=-1)
