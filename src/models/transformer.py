@@ -441,10 +441,12 @@ class FurnitureEmbeddingPredictor(nn.Module):
             if self.num_candidates > 1:
                 conf_loss = F.cross_entropy(conf_logits, winner_idx)
                 total_loss = embed_loss + conf_weight * conf_loss
+                win_conf = F.softmax(conf_logits, dim=-1)[b_indices, winner_idx].mean().item()
             else:
                 total_loss = embed_loss
+                win_conf = 1.0
 
-            return total_loss, acc
+            return total_loss, acc, win_conf
 
         pbar = tqdm.tqdm(range(epochs))
 
@@ -456,6 +458,7 @@ class FurnitureEmbeddingPredictor(nn.Module):
 
                 epoch_loss = 0
                 epoch_acc = 0
+                epoch_conf = 0.0
 
                 for batch in train_loader:
 
@@ -504,7 +507,7 @@ class FurnitureEmbeddingPredictor(nn.Module):
                     winner_idx = torch.argmax(head_sims, dim=-1)                    # shape: [batch_size]
                     winning_preds = preds[batch_indices, winner_idx, :]            # shape: [batch_size, embed_dim]
 
-                    loss, batch_acc = _compute_loss_and_acc(
+                    loss, batch_acc, batch_conf = _compute_loss_and_acc(
                         winning_preds, head_sims, winner_idx, true_norm, conf_logits, batch, mask_idx
                     )
                     if self.item_residuals is not None and residual_reg > 0.0:
@@ -515,6 +518,7 @@ class FurnitureEmbeddingPredictor(nn.Module):
                     batch_loss_val = loss.item()
                     epoch_loss += batch_loss_val
                     epoch_acc += batch_acc
+                    epoch_conf += batch_conf
                     train_batch_losses.append(batch_loss_val)
                     train_batch_accs.append(batch_acc)
                     head_fracs = (
@@ -530,14 +534,17 @@ class FurnitureEmbeddingPredictor(nn.Module):
 
                 epoch_loss /= len(train_loader)
                 epoch_acc /= len(train_loader)
+                epoch_conf /= len(train_loader)
 
                 # Validation pass
                 val_loss = None
                 val_acc = None
+                val_conf = None
                 if val_loader is not None:
                     self.eval()
                     total_val_loss = 0.0
                     total_val_acc = 0.0
+                    total_val_conf = 0.0
                     val_batches = 0
                     val_rng = torch.Generator(device=self.device).manual_seed(42 + epoch)
 
@@ -574,7 +581,7 @@ class FurnitureEmbeddingPredictor(nn.Module):
                             winner_idx_val = torch.argmax(head_sims_val, dim=-1)
                             winning_preds_val = preds_val[b_indices_val, winner_idx_val, :]
 
-                            b_loss_val, b_acc_val = _compute_loss_and_acc(
+                            b_loss_val, b_acc_val, b_conf_val = _compute_loss_and_acc(
                                 winning_preds_val,
                                 head_sims_val,
                                 winner_idx_val,
@@ -586,11 +593,13 @@ class FurnitureEmbeddingPredictor(nn.Module):
 
                             total_val_loss += b_loss_val.item()
                             total_val_acc += b_acc_val
+                            total_val_conf += b_conf_val
                             val_batches += 1
 
                     if val_batches > 0:
                         val_loss = total_val_loss / val_batches
                         val_acc = total_val_acc / val_batches
+                        val_conf = total_val_conf / val_batches
                         val_losses.append(val_loss)
                         val_accs.append(val_acc)
                         val_batch_indices.append(len(train_batch_losses))
@@ -600,10 +609,14 @@ class FurnitureEmbeddingPredictor(nn.Module):
                 if live_plot:
                     _update_live_chart(epoch, batch_loss_val, batch_acc)
 
-                val_info = f", Val Loss: {val_loss:.4f}, Val Acc: {val_acc:.4f}" if val_loss is not None else ""
+                val_info = (
+                    f", Val Loss: {val_loss:.4f}, Val Acc: {val_acc:.4f}, Val Win Conf: {val_conf:.4f}"
+                    if val_loss is not None
+                    else ""
+                )
                 print(
                     f"Epoch {epoch + 1}/{epochs} - "
-                    f"Train Loss: {epoch_loss:.4f}, Train Acc: {epoch_acc:.4f}"
+                    f"Train Loss: {epoch_loss:.4f}, Train Acc: {epoch_acc:.4f}, Train Win Conf: {epoch_conf:.4f}"
                     f"{val_info}"
                 )
 
@@ -650,6 +663,7 @@ class TransformerEvaluator:
         train_rooms: list[list] = None,
         item_counts: dict = None,
         pop_weight: float = 0.0,
+        iic_weight: float = 0.0,
         room_type_embeddings: dict[str, torch.Tensor] = None,
     ):
         self.model = model.to("cpu")
@@ -659,6 +673,7 @@ class TransformerEvaluator:
         self.item_descriptions = item_descriptions
         self.return_strings = return_strings
         self.pop_weight = pop_weight
+        self.iic_weight = iic_weight
         self.room_type_embeddings = (
             {k: v.cpu() for k, v in room_type_embeddings.items()}
             if room_type_embeddings is not None
@@ -714,6 +729,24 @@ class TransformerEvaluator:
             if max_log > 0:
                 self.pop_bonus = log_counts / max_log
 
+        # Optional item-item co-occurrence prior aligned with self.item_ids
+        self.iic_co_counts = None
+        self.id_to_catalog_row = {iid: idx for idx, iid in enumerate(self.item_ids)}
+        if iic_weight > 0.0 and train_rooms is not None:
+            self.iic_co_counts = {}
+            for r in train_rooms:
+                items = r["item_ids"] if isinstance(r, dict) else r
+                for i in range(len(items)):
+                    a = items[i]
+                    if a not in self.iic_co_counts:
+                        self.iic_co_counts[a] = {}
+                    for j in range(i + 1, len(items)):
+                        b = items[j]
+                        if b not in self.iic_co_counts:
+                            self.iic_co_counts[b] = {}
+                        self.iic_co_counts[a][b] = self.iic_co_counts[a].get(b, 0) + 1
+                        self.iic_co_counts[b][a] = self.iic_co_counts[b].get(a, 0) + 1
+
     def _get_item_emb(self, item):
         if item in self.id_to_emb:
             return self.id_to_emb[item]
@@ -751,6 +784,19 @@ class TransformerEvaluator:
             head_sims = torch.matmul(preds[0], self.catalog_norm.T)  # shape: (num_candidates, N)
             if self.pop_bonus is not None and self.pop_weight > 0.0:
                 head_sims = head_sims + self.pop_weight * self.pop_bonus.unsqueeze(0)
+            if self.iic_co_counts is not None and self.iic_weight > 0.0:
+                iic_scores = torch.zeros(len(self.item_ids), dtype=torch.float32)
+                for item in room:
+                    neighbors = self.iic_co_counts.get(item)
+                    if neighbors:
+                        for neighbor_id, cnt in neighbors.items():
+                            row_idx = self.id_to_catalog_row.get(neighbor_id)
+                            if row_idx is not None:
+                                iic_scores[row_idx] += cnt
+                log_iic = torch.log1p(iic_scores)
+                max_iic = log_iic.max()
+                if max_iic > 0:
+                    head_sims = head_sims + self.iic_weight * (log_iic / max_iic).unsqueeze(0)
 
             # 5. Aggregate candidate heads
             if self.aggregation in ("interleaved", "sampled_interleaved"):
