@@ -22,8 +22,9 @@ the next one, or set SAVE_FIGURES = True to save .png files to
 data/analysis/pca/ instead.
 
 Datasets:
-- "df_caption", "df_short": DeepFurniture items, embeddings from
-  image_to_text/build_texts.py.
+- "df_caption", "df_short", "df_caption_only": DeepFurniture items,
+  embeddings from image_to_text/build_texts.py. "df_caption_only" is the
+  caption sentence alone, without the IKEA template around it.
 - "ikea": IKEA catalogue, embeddings from data_generation/item_encoder.py
   (data/item_embeddings.pt). Only "ikea_category" exists for these.
 - "df_short+ikea": both in one PCA (shared embedding space). Use
@@ -61,7 +62,7 @@ from sklearn.metrics import silhouette_score  # noqa: E402
 # SETTINGS - change these before running
 # ===========================================================================
 
-DATASET = "df_caption"  # "df_caption", "df_short", "ikea" or "df_short+ikea"
+DATASET = "df_caption"  # "df_caption", "df_caption_only", "df_short", "ikea" or "df_short+ikea"
 
 # One figure per attribute (see the list at the top of this file).
 COLOR_BY = ["df_category", "ikea_category", "df_style", "vlm_style", "colour", "material"]
@@ -170,7 +171,7 @@ def load_df(variant):
     Load DeepFurniture items with their embeddings and attributes.
 
     Args:
-        variant: "caption" or "short" (which embeddings file to use).
+        variant: "caption", "caption_only" or "short" (which embeddings file to use).
 
     Returns:
         (emb, table): float32 array (one normalized row per item) and a
@@ -235,12 +236,12 @@ def load_dataset(name):
     """
     parts = []
     for part in name.split("+"):
-        if part in ("df_caption", "df_short"):
+        if part in ("df_caption", "df_caption_only", "df_short"):
             parts.append(load_df(part.split("_", 1)[1]))
         elif part == "ikea":
             parts.append(load_ikea())
         else:
-            raise ValueError(f'Unknown dataset {part!r}; use "df_caption", "df_short" or "ikea"')
+            raise ValueError(f'Unknown dataset {part!r}; use "df_caption", "df_caption_only", "df_short" or "ikea"')
     emb = np.concatenate([p[0] for p in parts])
     table = pd.concat([p[1] for p in parts], ignore_index=True)
     emb /= np.linalg.norm(emb, axis=1, keepdims=True)  # should already be normalized
