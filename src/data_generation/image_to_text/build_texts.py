@@ -16,6 +16,11 @@ Only short_description differs between the text variants:
     rich    - type, colour, material, details        "..., painted wood, panelled fronts"
     caption - the model's one-sentence caption
 
+One variant skips the IKEA template and is just the caption sentence, with
+no "Product series: . Category: ... Designer: ." around it:
+
+    caption_only - "A white shelving unit with blue cabinet doors and open shelves."
+
 Only "short" carries the same kind of information as the IKEA texts, so
 it is the variant for training on one dataset and testing on the other.
 
@@ -38,7 +43,9 @@ import pandas as pd  # noqa: E402
 from src.data_generation.image_to_text import config  # noqa: E402
 from src.data_generation.image_to_text.dataset import find_captions_file, load_captions  # noqa: E402
 
-TEXT_VARIANTS = ("short", "medium", "rich", "caption")
+TEXT_VARIANTS = ("short", "medium", "rich", "caption", "caption_only")
+# Variants used as they are, without the IKEA template (build_item_text).
+PLAIN_VARIANTS = ("caption_only",)
 
 
 # ===========================================================================
@@ -49,7 +56,7 @@ TEXT_VARIANTS = ("short", "medium", "rich", "caption")
 CAPTIONS_FILE = "full_Qwen3.5-2B_full_v2.jsonl"
 
 # Which text versions to build (see the top of this file).
-VARIANTS = ["short", "caption"]
+VARIANTS = ["short", "caption", "caption_only"]
 
 DROP_UNCERTAIN = False  # True: leave out items the model was unsure about
 MAKE_EMBEDDINGS = True  # False: only write the texts CSV
@@ -62,6 +69,7 @@ _VARIANT_FIELDS = {
     "medium": ("type", "colour"),
     "rich": ("type", "colour", "material", "details"),
     "caption": ("caption",),
+    "caption_only": ("caption",),
 }
 
 
@@ -81,6 +89,8 @@ def compose_description(fields, variant):
         return None
     if variant == "caption":
         return fields["caption"].rstrip(".") or None
+    if variant == "caption_only":
+        return fields["caption"].strip() or None
     parts = [fields[name] for name in _VARIANT_FIELDS[variant] if fields[name]]
     return ", ".join(parts)
 
@@ -125,6 +135,9 @@ def build_text_table(captions_path, variants=TEXT_VARIANTS, drop_uncertain=False
         for variant in variants:
             description = compose_description(fields, variant)
             if description is None:
+                continue
+            if variant in PLAIN_VARIANTS:
+                row[f"text_{variant}"] = description
                 continue
             # Same columns as processed_ikea_data.csv, so build_item_text
             # treats it exactly like an IKEA item.

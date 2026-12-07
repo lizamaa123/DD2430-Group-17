@@ -95,6 +95,7 @@ Only the description part changes between the versions:
 | `medium` | type + colour | Experiments within DeepFurniture only. |
 | `rich` | type + colour + material + details | Experiments within DeepFurniture only. |
 | `caption` | the free sentence | Experiments within DeepFurniture only. |
+| `caption_only` | the free sentence on its own, **without** the IKEA template (no "Product series: . Category: … Designer: ." around it) | Experiments within DeepFurniture only. The template is mostly empty for DeepFurniture and changes the embedding a lot: the cosine similarity between `caption` and `caption_only` is only 0.83 on average. |
 
 The longer versions contain information the IKEA texts don't have (like colour), so they
 would make the two datasets look more different than they are.
