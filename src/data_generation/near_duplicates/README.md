@@ -35,11 +35,13 @@ builder drop them.
    annotations are almost always one lamp: 26 of 28 were duplicates, from IoU
    0.40. Other categories were duplicates from 0.70 and separate below 0.69.
 3. `review_annotations.py` with `MODE = "all"`: every pair at or above
-   `REVIEW_ALL_MIN_IOU = {"Chair#Stool": 0.65, "Lamp": 0.2, "default": 0.4}`
-   in `annotations.py` (269 pairs; the sample labels are reused). Each limit
-   is below the lowest duplicate found in the sample. **Assumption:** below
-   the limits nothing is a duplicate. 45 reviewed chair pairs below 0.65 were
-   all separate (about 1,700 such pairs exist).
+   `REVIEW_ALL_MIN_IOU` in `annotations.py`, reusing the sample labels. The
+   limits started at lamp 0.2 and other 0.4, below the lowest duplicates in
+   the sample. The full review found duplicates down to lamp 0.25 and other
+   0.44, so both limits were lowered by 0.1 (to lamp 0.1, other 0.3) to check
+   the boundary. Chairs stay at 0.65. **Assumption:** below the limits nothing
+   is a duplicate. 45 reviewed chair pairs below 0.65 were all separate (about
+   1,700 such pairs exist).
 4. `write_duplicate_annotations.py`: dry run, then write the list. For every
    pair labelled duplicate the later annotation is dropped.
 5. Rerun `delete_duplicate_scenes` (dry run first) in `download_DeepFurniture.py`

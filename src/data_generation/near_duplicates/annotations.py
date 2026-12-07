@@ -40,10 +40,12 @@ PER_BAND = 15
 SEED = 42
 
 # Every pair at or above this box IoU is reviewed by hand (review_annotations.py
-# with MODE = "all"); below it nothing is dropped. Set from the sample: the
-# lowest duplicates found were lamp 0.40, other 0.70 and chair 0.73, while 45
-# reviewed chair pairs below 0.65 were all separate (there are ~1,700 of those).
-REVIEW_ALL_MIN_IOU = {"Chair#Stool": 0.65, "Lamp": 0.2, "default": 0.4}
+# with MODE = "all"); below it nothing is dropped. First set from the sample
+# (lowest duplicates: lamp 0.40, other 0.70, chair 0.73; 45 reviewed chair
+# pairs below 0.65 were all separate, of ~1,700). The full review then found
+# duplicates down to lamp 0.25 and other 0.44, so the lamp and other limits
+# were lowered by 0.1 to check the boundary.
+REVIEW_ALL_MIN_IOU = {"Chair#Stool": 0.65, "Lamp": 0.1, "default": 0.3}
 
 LABELS = {
     "1": "duplicate",  # the same physical object annotated twice
