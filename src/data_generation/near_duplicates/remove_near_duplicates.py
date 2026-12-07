@@ -47,11 +47,11 @@ from src.data_generation.near_duplicates import pairs as P  # noqa: E402
 
 # Item overlap at or above which two scenes count as the same room. Must be
 # set (from analyse_reviews.py) before running.
-REMOVE_MIN_OVERLAP = None
+REMOVE_MIN_OVERLAP = 0.4
 # Minimum number of shared distinct items (0: overlap only). Small rooms reach
 # a high overlap by sharing just 2 items; in the review those were mostly
 # different rooms.
-MIN_SHARED = 0
+MIN_SHARED = 3
 # Categories left out when computing the overlap, e.g. ("Door", "Curtain",
 # "Lamp"), if analyse_reviews.py shows that separates the labels better.
 IGNORE_CATEGORIES = ()

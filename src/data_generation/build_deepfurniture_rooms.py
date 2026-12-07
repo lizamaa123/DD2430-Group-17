@@ -23,11 +23,12 @@ on both datasets:
              Duplicate annotations (the same item annotated twice at the same
              place) listed in deepfurniture_duplicate_annotations.txt are
              dropped.
-- split:     random train/val/test split with the same proportions and seed
-             as room_generator.split_rooms. With GROUP_MIN_OVERLAP set,
-             scenes linked by item overlap >= GROUP_MIN_OVERLAP (near
-             duplicates and open-plan views, see near_duplicates/) are put
-             in the same split, so no test room has a near copy in train.
+- split:     random train/val/test split (80/10/10, seed 42, as
+             room_generator.split_rooms), stratified by room type so each
+             split has about the same share of every room type. Similar
+             scenes (item overlap >= GROUP_MIN_OVERLAP with >= GROUP_MIN_SHARED
+             shared items, see near_duplicates/) are kept in the same split,
+             so no test room has a near copy in train.
 
 Scenes listed in deepfurniture_excluded_scenes.txt (exact duplicates) are
 left out. If near_duplicates/remove_near_duplicates.py has written
@@ -83,20 +84,26 @@ ROOM_LABELS_PATH = os.path.join(
 MIN_CONFIDENCE = "high"
 UNCERTAIN_ROOM_TYPE = "other"
 
-# Same as room_generator.split_rooms.
+# Same proportions and seed as room_generator.split_rooms.
 TRAIN_FRACTION = 0.8
 VAL_FRACTION = 0.1
 TEST_FRACTION = 0.1
 SEED = 42
 
-# Scenes with item overlap >= this (chains included) go to the same split.
-# Chosen with near_duplicates/analyse_reviews.py; must be <= the
-# REMOVE_MIN_OVERLAP used for the near-duplicates file, so every removed
-# scene shares a split with its kept twin. None: plain random split.
-GROUP_MIN_OVERLAP = None
-GROUP_IGNORE_CATEGORIES = ()  # e.g. ("Door", "Curtain", "Lamp"), as in analyse_reviews.py
+# Every split gets about the same share of each room type.
+STRATIFY_BY_ROOM_TYPE = True
+
+# Scenes with item overlap >= GROUP_MIN_OVERLAP and >= GROUP_MIN_SHARED shared
+# distinct items (chains included) go to the same split. Chosen with
+# near_duplicates/analyse_reviews.py, looser than the removal rule
+# (REMOVE_MIN_OVERLAP 0.4, MIN_SHARED 3), so every removed scene shares a split
+# with its kept twin and most same-room pairs that removal misses do too.
+# Without the shared-items condition, small rooms chain into huge groups
+# (one of 344 rooms at overlap 0.4). None: every room is its own group.
+GROUP_MIN_OVERLAP = 0.3
+GROUP_MIN_SHARED = 3
+GROUP_IGNORE_CATEGORIES = ()
 GROUP_MIN_ITEMS = 3  # smaller scenes are never grouped
-GROUP_MIN_SHARED = 0  # minimum shared distinct items to link two scenes; <= MIN_SHARED of the removal
 
 # ===========================================================================
 
@@ -190,84 +197,89 @@ def build_rooms(scene_items_path, excluded_scenes_path, room_labels=None):
     return rooms
 
 
-def split_rooms(rooms, train=TRAIN_FRACTION, val=VAL_FRACTION, test=TEST_FRACTION, seed=SEED):
+def similar_room_groups(rooms, scene_items_path, min_overlap, ignore_categories=(), min_items=3, min_shared=0):
     """
-    Random room-level split, the same method as room_generator.split_rooms
-    (copied, since importing room_generator loads the IKEA data).
-
-    Args:
-        rooms: List of room dicts.
-        train, val, test: Fractions, summing to 1.
-        seed: Random seed.
-
-    Returns:
-        The rooms in shuffled order, each with a "split" key.
-    """
-    assert abs(train + val + test - 1.0) < 1e-6
-
-    rng = random.Random(seed)
-    shuffled = rooms[:]
-    rng.shuffle(shuffled)
-
-    n_train = int(len(shuffled) * train)
-    n_val = int(len(shuffled) * val)
-    for i, room in enumerate(shuffled):
-        if i < n_train:
-            room["split"] = "train"
-        elif i < n_train + n_val:
-            room["split"] = "val"
-        else:
-            room["split"] = "test"
-    return shuffled
-
-
-def group_split_rooms(rooms, scene_items_path, min_overlap, ignore_categories=(), min_items=3, min_shared=0,
-                      train=TRAIN_FRACTION, val=VAL_FRACTION, test=TEST_FRACTION, seed=SEED):
-    """
-    Random split that keeps similar scenes together: scenes linked by a
-    chain of item overlaps >= min_overlap form a group, the groups are
-    shuffled, and whole groups are assigned to train, then val, then test
-    until each has its share of rooms (so the fractions are approximate).
+    Groups of rooms that must share a split: rooms linked by a chain of pairs
+    with item overlap >= min_overlap and >= min_shared shared distinct items
+    (see near_duplicates/pairs.find_pairs). Every other room is its own group.
 
     Args:
         rooms: List of room dicts.
         scene_items_path: DeepFurniture metadata/scene_items.json.
-        min_overlap: Item overlap that links two scenes.
+        min_overlap: Item overlap that links two scenes. None: no linking,
+            every room is its own group.
         ignore_categories: Categories left out when computing the overlap.
         min_items: Scenes with fewer items are never grouped.
         min_shared: Minimum shared distinct items to link two scenes.
+
+    Returns:
+        List of lists of room ids.
+    """
+    room_ids = sorted(room["room_id"] for room in rooms)
+    if min_overlap is None:
+        return [[room_id] for room_id in room_ids]
+    from src.data_generation.near_duplicates import pairs as P
+
+    with open(scene_items_path) as f:
+        scene_items = json.load(f)
+    scenes = {scene_id: _drop_listed_annotations(scene_id, scene_items[scene_id]) for scene_id in room_ids}
+    linked = P.deepfurniture._connected_groups(P.find_pairs(scenes, min_overlap, min_items, ignore_categories, min_shared))
+    grouped = {room_id for group in linked for room_id in group}
+    print(f"Similar-room groups: {len(grouped)} rooms in {len(linked)} groups (overlap >= {min_overlap}, "
+          f"shared items >= {min_shared}, largest {max(map(len, linked), default=0)}), "
+          f"{len(room_ids) - len(grouped)} rooms on their own")
+    return linked + [[room_id] for room_id in room_ids if room_id not in grouped]
+
+
+def split_rooms(rooms, groups, stratify=True, train=TRAIN_FRACTION, val=VAL_FRACTION, test=TEST_FRACTION, seed=SEED):
+    """
+    Random train/val/test split of whole groups (see similar_room_groups),
+    stratified by room type: every split gets about the same share of each
+    room type as the whole dataset.
+
+    The groups are shuffled (seed) and then taken largest first (big groups
+    are the hardest to place). Each group goes to the split that is furthest
+    below its target for the room types in the group, measured relative to
+    the target: sum over the group's rooms of (target - current) / target of
+    that split and room type. Without stratify, all rooms count as one type
+    and only the split sizes are balanced.
+
+    Args:
+        rooms: List of room dicts with "room_type".
+        groups: List of lists of room ids, covering every room once.
+        stratify: Balance room types (True) or only split sizes (False).
         train, val, test: Fractions, summing to 1.
         seed: Random seed.
 
     Returns:
-        The rooms in shuffled order, each with a "split" key.
+        The rooms in a random order (by group), each with a "split" key.
     """
-    from src.data_generation.near_duplicates import pairs as P
-
     assert abs(train + val + test - 1.0) < 1e-6
-    with open(scene_items_path) as f:
-        scene_items = json.load(f)
-    room_ids = {room["room_id"] for room in rooms}
-    scenes = {scene_id: _drop_listed_annotations(scene_id, scene_items[scene_id]) for scene_id in sorted(room_ids)}
+    fractions = {"train": train, "val": val, "test": test}
+    type_of = {room["room_id"]: (str(room["room_type"]) if stratify else "all") for room in rooms}
+    totals = Counter(type_of.values())
+    target = {split: {t: fraction * n for t, n in totals.items()} for split, fraction in fractions.items()}
+    current = {split: Counter() for split in fractions}
 
-    linked = P.deepfurniture._connected_groups(P.find_pairs(scenes, min_overlap, min_items, ignore_categories, min_shared))
-    grouped = {scene_id for group in linked for scene_id in group}
-    groups = linked + [[scene_id] for scene_id in sorted(room_ids - grouped)]
-    print(f"Grouped split: {len(grouped)} rooms in {len(linked)} groups of similar rooms "
-          f"(overlap >= {min_overlap}, largest {max(map(len, linked), default=0)}), "
-          f"{len(room_ids) - len(grouped)} rooms on their own")
-
+    groups = [list(group) for group in groups]
     rng = random.Random(seed)
     rng.shuffle(groups)
-    split_of, assigned = {}, 0
-    n_train, n_val = int(len(rooms) * train), int(len(rooms) * val)
-    for group in groups:
-        split = "train" if assigned < n_train else "val" if assigned < n_train + n_val else "test"
-        for scene_id in group:
-            split_of[scene_id] = split
-        assigned += len(group)
+    groups.sort(key=len, reverse=True)  # stable: random order within each size
 
-    order = {scene_id: index for index, scene_id in enumerate(scene_id for group in groups for scene_id in group)}
+    split_of = {}
+    for group in groups:
+        types = Counter(type_of[room_id] for room_id in group)
+
+        def need(split):
+            return sum(n * (target[split][t] - current[split][t]) / target[split][t]
+                       for t, n in types.items() if target[split][t] > 0)
+
+        split = max(fractions, key=need)
+        current[split].update(types)
+        for room_id in group:
+            split_of[room_id] = split
+
+    order = {room_id: index for index, room_id in enumerate(room_id for group in groups for room_id in group)}
     shuffled = sorted(rooms, key=lambda room: order[room["room_id"]])
     for room in shuffled:
         room["split"] = split_of[room["room_id"]]
@@ -311,6 +323,15 @@ def print_summary(rooms, captions_path=None):
     repeated = sum(len(set(room["item_ids"])) < len(room["item_ids"]) for room in rooms)
     print(f"Rooms with a repeated identical item: {repeated}")
 
+    by_split = {split: Counter(room["room_type"] for room in rooms if room["split"] == split)
+                for split in ("train", "val", "test")}
+    print(f"Room types per split (share of the split):\n  {'room type':<14}" +
+          "".join(f"{split:>8}" for split in by_split) + f"{'all':>8}")
+    overall = Counter(room["room_type"] for room in rooms)
+    for room_type, _ in overall.most_common():
+        cells = "".join(f"{by_split[s][room_type] / max(sum(by_split[s].values()), 1):>8.1%}" for s in by_split)
+        print(f"  {str(room_type):<14}{cells}{overall[room_type] / len(rooms):>8.1%}")
+
     room_types = Counter(room["room_type"] for room in rooms)
     print("Room types:")
     for room_type, count in room_types.most_common():
@@ -338,11 +359,9 @@ def main():
     """Run with the SETTINGS at the top of this file."""
     room_labels = load_room_labels(ROOM_LABELS_PATH) if ROOM_LABELS_PATH else None
     rooms = build_rooms(SCENE_ITEMS_PATH, EXCLUDED_SCENES_PATH, room_labels)
-    if GROUP_MIN_OVERLAP is None:
-        rooms = split_rooms(rooms)
-    else:
-        rooms = group_split_rooms(rooms, SCENE_ITEMS_PATH, GROUP_MIN_OVERLAP, GROUP_IGNORE_CATEGORIES, GROUP_MIN_ITEMS,
-                                  GROUP_MIN_SHARED)
+    groups = similar_room_groups(rooms, SCENE_ITEMS_PATH, GROUP_MIN_OVERLAP, GROUP_IGNORE_CATEGORIES,
+                                 GROUP_MIN_ITEMS, GROUP_MIN_SHARED)
+    rooms = split_rooms(rooms, groups, stratify=STRATIFY_BY_ROOM_TYPE and room_labels is not None)
 
     os.makedirs(os.path.dirname(OUTPUT_PATH), exist_ok=True)
     with open(OUTPUT_PATH, "w") as f:

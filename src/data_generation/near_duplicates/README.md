@@ -93,6 +93,28 @@ whose scene is later removed are skipped.
 The near-duplicates list is **not** applied everywhere like the exact-duplicate
 list. Only the room builder reads it, so both versions can be used.
 
+## Result (2026-12-07)
+
+- **Review:** 195 labelled pairs. 122 were the same room (54 another view, 49
+  items swapped, 19 both), 73 were different, none open plan. Below overlap
+  0.4 almost none were the same room: 0 of 25 at 0.2–0.3, 1 of 24 at 0.3–0.4.
+- **Removal rule:** overlap ≥ 0.4 and ≥ 3 shared items. Estimated precision 86%
+  and recall 85%. Random greedy removes 4,551 of 19,388 rooms; keeping the
+  fewest-near-duplicates first would remove 4,418.
+- **Grouping rule** (looser, so missed same-room pairs share a split): overlap
+  ≥ 0.3 and ≥ 3 shared items. That gives 8,074 rooms in 2,756 groups, the
+  largest 70.
+- **Split:** 80/10/10, stratified by room type. Every room type's share is
+  within 0.1 points across splits in the full file, and within about 0.6 in
+  the file without near duplicates.
+- **Files:** `deepfurniture_rooms.json` (19,388 rooms) and
+  `deepfurniture_rooms_no_near_duplicates.json` (14,837 rooms, the same splits).
+  690 items occur only in removed rooms.
+- **Known gap:** same-room pairs that share only 2 items are neither removed
+  nor grouped (9 of 122 reviewed same-room pairs). At overlap ≥ 0.4, 645 pairs
+  that share ≤ 2 items cross splits; in the review most such pairs were
+  different rooms.
+
 ## Findings so far (before the hand review)
 
 - With the old plain random split, 941 of 2,718 near-duplicate twins (overlap
