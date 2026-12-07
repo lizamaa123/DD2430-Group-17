@@ -62,7 +62,7 @@ from sklearn.metrics import silhouette_score  # noqa: E402
 # SETTINGS - change these before running
 # ===========================================================================
 
-DATASET = "df_caption"  # "df_caption", "df_caption_only", "df_short", "ikea" or "df_short+ikea"
+DATASET = "df_caption_only"  # "df_caption", "df_caption_only", "df_short", "ikea" or "df_short+ikea"
 
 # One figure per attribute (see the list at the top of this file).
 COLOR_BY = ["df_category", "ikea_category", "df_style", "vlm_style", "colour", "material"]
