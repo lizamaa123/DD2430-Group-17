@@ -20,10 +20,20 @@ on both datasets:
 - item_ids:  the scene's furniture ids as ints, the same keys as the embedding
              files from image_to_text/build_texts.py. Repeated identical items
              are kept, and all categories (doors, lamps, ...) are kept.
-- split:     random train/val/test split, done the same way as
-             room_generator.split_rooms (same proportions and seed).
+             Duplicate annotations (the same item annotated twice at the same
+             place) listed in deepfurniture_duplicate_annotations.txt are
+             dropped.
+- split:     random train/val/test split with the same proportions and seed
+             as room_generator.split_rooms. With GROUP_MIN_OVERLAP set,
+             scenes linked by item overlap >= GROUP_MIN_OVERLAP (near
+             duplicates and open-plan views, see near_duplicates/) are put
+             in the same split, so no test room has a near copy in train.
 
-Scenes listed in deepfurniture_excluded_scenes.txt (duplicates) are left out.
+Scenes listed in deepfurniture_excluded_scenes.txt (exact duplicates) are
+left out. If near_duplicates/remove_near_duplicates.py has written
+deepfurniture_near_duplicate_scenes.txt, a second file without those scenes
+is written too (OUTPUT_PATH_NO_NEAR_DUPLICATES). It is the first file minus
+those rooms, with the same splits, so results on the two are comparable.
 The text version (short, caption, ...) is not part of this file: it is chosen
 by which embeddings file is loaded together with it.
 
@@ -33,9 +43,14 @@ How to use: run this file. The settings are below.
 import json
 import os
 import random
+import sys
 from collections import Counter
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+from src.data_generation.download_DeepFurniture import _drop_listed_annotations  # noqa: E402
 
 
 # ===========================================================================
@@ -45,6 +60,13 @@ REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 SCENE_ITEMS_PATH = os.path.join(REPO_ROOT, "data", "deepfurniture", "data", "metadata", "scene_items.json")
 EXCLUDED_SCENES_PATH = os.path.join(REPO_ROOT, "src", "data_generation", "deepfurniture_excluded_scenes.txt")
 OUTPUT_PATH = os.path.join(REPO_ROOT, "data", "deepfurniture", "deepfurniture_rooms.json")
+
+# Near duplicates chosen by near_duplicates/remove_near_duplicates.py. If the
+# file exists, a second rooms file without them is written.
+NEAR_DUPLICATES_PATH = os.path.join(REPO_ROOT, "src", "data_generation", "deepfurniture_near_duplicate_scenes.txt")
+OUTPUT_PATH_NO_NEAR_DUPLICATES = os.path.join(
+    REPO_ROOT, "data", "deepfurniture", "deepfurniture_rooms_no_near_duplicates.json"
+)
 
 # Optional: a caption file from run_captioning.py, to check that every item in
 # the rooms has a description. Set to None to skip the check.
@@ -66,6 +88,14 @@ TRAIN_FRACTION = 0.8
 VAL_FRACTION = 0.1
 TEST_FRACTION = 0.1
 SEED = 42
+
+# Scenes with item overlap >= this (chains included) go to the same split.
+# Chosen with near_duplicates/analyse_reviews.py; must be <= the
+# REMOVE_MIN_OVERLAP used for the near-duplicates file, so every removed
+# scene shares a split with its kept twin. None: plain random split.
+GROUP_MIN_OVERLAP = None
+GROUP_IGNORE_CATEGORIES = ()  # e.g. ("Door", "Curtain", "Lamp"), as in analyse_reviews.py
+GROUP_MIN_ITEMS = 3  # smaller scenes are never grouped
 
 # ===========================================================================
 
@@ -151,7 +181,7 @@ def build_rooms(scene_items_path, excluded_scenes_path, room_labels=None):
             "room_id": scene_id,
             "room_type": room_type,
             "room_type_confidence": confidence,
-            "item_ids": [int(item["furniture_id"]) for item in scene_items[scene_id]],
+            "item_ids": [int(item["furniture_id"]) for item in _drop_listed_annotations(scene_id, scene_items[scene_id])],
         })
 
     print(f"Scenes in scene_items.json: {len(scene_items)}, excluded: {len(excluded)}, "
@@ -188,6 +218,82 @@ def split_rooms(rooms, train=TRAIN_FRACTION, val=VAL_FRACTION, test=TEST_FRACTIO
         else:
             room["split"] = "test"
     return shuffled
+
+
+def group_split_rooms(rooms, scene_items_path, min_overlap, ignore_categories=(), min_items=3,
+                      train=TRAIN_FRACTION, val=VAL_FRACTION, test=TEST_FRACTION, seed=SEED):
+    """
+    Random split that keeps similar scenes together: scenes linked by a
+    chain of item overlaps >= min_overlap form a group, the groups are
+    shuffled, and whole groups are assigned to train, then val, then test
+    until each has its share of rooms (so the fractions are approximate).
+
+    Args:
+        rooms: List of room dicts.
+        scene_items_path: DeepFurniture metadata/scene_items.json.
+        min_overlap: Item overlap that links two scenes.
+        ignore_categories: Categories left out when computing the overlap.
+        min_items: Scenes with fewer items are never grouped.
+        train, val, test: Fractions, summing to 1.
+        seed: Random seed.
+
+    Returns:
+        The rooms in shuffled order, each with a "split" key.
+    """
+    from src.data_generation.near_duplicates import pairs as P
+
+    assert abs(train + val + test - 1.0) < 1e-6
+    with open(scene_items_path) as f:
+        scene_items = json.load(f)
+    room_ids = {room["room_id"] for room in rooms}
+    scenes = {scene_id: _drop_listed_annotations(scene_id, scene_items[scene_id]) for scene_id in sorted(room_ids)}
+
+    linked = P.deepfurniture._connected_groups(P.find_pairs(scenes, min_overlap, min_items, ignore_categories))
+    grouped = {scene_id for group in linked for scene_id in group}
+    groups = linked + [[scene_id] for scene_id in sorted(room_ids - grouped)]
+    print(f"Grouped split: {len(grouped)} rooms in {len(linked)} groups of similar rooms "
+          f"(overlap >= {min_overlap}, largest {max(map(len, linked), default=0)}), "
+          f"{len(room_ids) - len(grouped)} rooms on their own")
+
+    rng = random.Random(seed)
+    rng.shuffle(groups)
+    split_of, assigned = {}, 0
+    n_train, n_val = int(len(rooms) * train), int(len(rooms) * val)
+    for group in groups:
+        split = "train" if assigned < n_train else "val" if assigned < n_train + n_val else "test"
+        for scene_id in group:
+            split_of[scene_id] = split
+        assigned += len(group)
+
+    order = {scene_id: index for index, scene_id in enumerate(scene_id for group in groups for scene_id in group)}
+    shuffled = sorted(rooms, key=lambda room: order[room["room_id"]])
+    for room in shuffled:
+        room["split"] = split_of[room["room_id"]]
+    return shuffled
+
+
+def check_twins_share_split(rooms, near_duplicates):
+    """
+    Warn about removed near duplicates whose kept twin is in another split
+    (happens when GROUP_MIN_OVERLAP is None or higher than the removal
+    threshold): in the file with near duplicates, such pairs leak across
+    the split.
+
+    Args:
+        rooms: Room dicts with "split".
+        near_duplicates: Dict removed scene_id -> kept scene_id.
+
+    Returns:
+        None.
+    """
+    split_of = {room["room_id"]: room["split"] for room in rooms}
+    different = sum(
+        1 for removed, kept in near_duplicates.items()
+        if removed in split_of and kept in split_of and split_of[removed] != split_of[kept]
+    )
+    if different:
+        print(f"WARNING: {different} of {len(near_duplicates)} removed near duplicates are in another split than "
+              f"their kept twin. Set GROUP_MIN_OVERLAP <= the removal threshold to avoid this.")
 
 
 def print_summary(rooms, captions_path=None):
@@ -230,14 +336,30 @@ def main():
     """Run with the SETTINGS at the top of this file."""
     room_labels = load_room_labels(ROOM_LABELS_PATH) if ROOM_LABELS_PATH else None
     rooms = build_rooms(SCENE_ITEMS_PATH, EXCLUDED_SCENES_PATH, room_labels)
-    rooms = split_rooms(rooms)
+    if GROUP_MIN_OVERLAP is None:
+        rooms = split_rooms(rooms)
+    else:
+        rooms = group_split_rooms(rooms, SCENE_ITEMS_PATH, GROUP_MIN_OVERLAP, GROUP_IGNORE_CATEGORIES, GROUP_MIN_ITEMS)
 
     os.makedirs(os.path.dirname(OUTPUT_PATH), exist_ok=True)
     with open(OUTPUT_PATH, "w") as f:
         json.dump(rooms, f, indent=2)
     print(f"Wrote {len(rooms)} rooms to {OUTPUT_PATH}")
-
     print_summary(rooms, CAPTIONS_PATH)
+
+    if not os.path.exists(NEAR_DUPLICATES_PATH):
+        print(f"\nNo near-duplicates file ({NEAR_DUPLICATES_PATH}), so no second rooms file.")
+        return
+    from src.data_generation.near_duplicates.pairs import read_near_duplicates
+
+    near_duplicates = read_near_duplicates(NEAR_DUPLICATES_PATH)
+    check_twins_share_split(rooms, near_duplicates)
+    without = [room for room in rooms if room["room_id"] not in near_duplicates]
+    with open(OUTPUT_PATH_NO_NEAR_DUPLICATES, "w") as f:
+        json.dump(without, f, indent=2)
+    print(f"\nWrote {len(without)} rooms ({len(rooms) - len(without)} near duplicates left out) "
+          f"to {OUTPUT_PATH_NO_NEAR_DUPLICATES}")
+    print_summary(without, CAPTIONS_PATH)
 
 
 if __name__ == "__main__":

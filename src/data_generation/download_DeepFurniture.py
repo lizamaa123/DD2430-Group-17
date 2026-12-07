@@ -1,3 +1,4 @@
+import functools
 import io
 import json
 import math
@@ -51,6 +52,15 @@ REMOTE_BLOCK_SIZE = 8 * 1024 * 1024
 # not in data/, so it is committed and shared by everyone. Written by
 # delete_duplicate_scenes.
 EXCLUDED_SCENES_PATH = os.path.join(os.path.dirname(__file__), "deepfurniture_excluded_scenes.txt")
+
+# Some scenes annotate the same item twice at (almost) the same place, e.g.
+# one scene lists all its 9 items twice with identical boxes. The extra
+# annotations, found by hand with near_duplicates/review_annotations.py and
+# written by near_duplicates/write_duplicate_annotations.py, are listed here
+# (one "scene_id index furniture_id" per line, index = position in the
+# scene's instance list) and dropped by every scene loader. Tracked like the
+# excluded-scenes list. If the file doesn't exist, nothing is dropped.
+DUPLICATE_ANNOTATIONS_PATH = os.path.join(os.path.dirname(__file__), "deepfurniture_duplicate_annotations.txt")
 
 # Scratch folder (inside cache_dir) that archives are downloaded into before
 # extraction. It is deleted when an archive is done or the run fails, and
@@ -402,7 +412,7 @@ def _stream_archive_members(subfolder, chunk_name, wanted, max_members=None):
     return found
 
 
-def _read_scene_items_from_hub(num_workers=8, num_archives=None):
+def _read_scene_items_from_hub(num_workers=8, num_archives=None, keep_duplicate_annotations=False):
     """
     Read every scene's item list (see _compact_instances) straight from
     the scene archives on the Hub into memory. Nothing is saved, but all
@@ -414,6 +424,8 @@ def _read_scene_items_from_hub(num_workers=8, num_archives=None):
         num_workers: Number of archives streamed in parallel.
         num_archives: Only read this many of the scene archives (each
             holds ~1,000 scenes), e.g. 1 for a quick test. None reads all.
+        keep_duplicate_annotations: If False (default), duplicate
+            annotations are dropped (see _drop_listed_annotations).
 
     Returns:
         Dict mapping scene_id to its list of instances.
@@ -436,6 +448,8 @@ def _read_scene_items_from_hub(num_workers=8, num_archives=None):
     with ThreadPoolExecutor(max_workers=max(1, min(num_workers, len(chunk_names)))) as executor:
         for result in tqdm(executor.map(read_archive, chunk_names), total=len(chunk_names), desc="Scene archives"):
             scenes.update(result)
+    if not keep_duplicate_annotations:
+        scenes = {scene_id: _drop_listed_annotations(scene_id, instances) for scene_id, instances in scenes.items()}
     return dict(sorted(scenes.items()))
 
 
@@ -726,7 +740,102 @@ def _compact_instances(annotation):
     return instances
 
 
-def _load_local_scene_items(cache_dir, num_workers=8):
+@functools.lru_cache(maxsize=None)
+def _load_duplicate_annotations(path=DUPLICATE_ANNOTATIONS_PATH):
+    """
+    Read the hand-labelled duplicate annotations (DUPLICATE_ANNOTATIONS_PATH).
+
+    Args:
+        path: The .txt list ("scene_id index furniture_id  # comment" lines).
+
+    Returns:
+        Dict (scene_id, index) -> furniture_id. Empty if the file doesn't exist.
+    """
+    if not os.path.exists(path):
+        return {}
+    listed = {}
+    with open(path) as f:
+        for line in f:
+            fields = line.split("#")[0].split()
+            if fields:
+                scene_id, index, furniture_id = fields
+                listed[(scene_id, int(index))] = furniture_id
+    return listed
+
+
+def _drop_listed_annotations(scene_id, instances):
+    """
+    Remove the scene's annotations listed in DUPLICATE_ANNOTATIONS_PATH.
+
+    Args:
+        scene_id: The scene.
+        instances: Its raw list of instances (see _compact_instances), in the
+            original order (the listed indices refer to it).
+
+    Returns:
+        List of instances, in the original order.
+    """
+    listed = _load_duplicate_annotations()
+    if not listed:
+        return instances
+    kept = []
+    for index, instance in enumerate(instances):
+        furniture_id = listed.get((scene_id, index))
+        if furniture_id is None:
+            kept.append(instance)
+        elif furniture_id != instance["furniture_id"]:
+            raise ValueError(f"{os.path.basename(DUPLICATE_ANNOTATIONS_PATH)} lists item {furniture_id} at index "
+                             f"{index} of scene {scene_id}, but that is item {instance['furniture_id']}")
+    return kept
+
+
+def _annotation_min_iou(category, min_iou):
+    """
+    A box-IoU threshold for one category (used by the annotation analysis).
+
+    Args:
+        category: Item category, e.g. "Lamp".
+        min_iou: A number, None, or a dict category -> number/None with an
+            optional "default".
+
+    Returns:
+        float, or None (never drop).
+    """
+    if isinstance(min_iou, dict):
+        return min_iou.get(category, min_iou.get("default"))
+    return min_iou
+
+
+def _drop_duplicate_annotations(instances, min_iou):
+    """
+    Threshold version of the cleanup, used by the annotation analysis to
+    compare thresholds (the loaders use the hand-labelled list instead, see
+    _drop_listed_annotations): remove annotations of an item already
+    annotated with box IoU >= the category's threshold.
+
+    Args:
+        instances: A scene's list of instances (see _compact_instances).
+        min_iou: A number in (0, 1], or a dict per category (see
+            _annotation_min_iou). None: nothing is removed.
+
+    Returns:
+        List of instances, in the original order.
+    """
+    if min_iou is None:
+        return instances
+    kept_boxes = defaultdict(list)
+    kept = []
+    for instance in instances:
+        boxes = kept_boxes[instance["furniture_id"]]
+        threshold = _annotation_min_iou(instance["category"], min_iou)
+        if threshold is not None and any(_box_iou(instance["box"], box) >= threshold for box in boxes):
+            continue
+        boxes.append(instance["box"])
+        kept.append(instance)
+    return kept
+
+
+def _load_local_scene_items(cache_dir, num_workers=8, keep_duplicate_annotations=False):
     """
     Load the item list of every scene downloaded to cache_dir, using the
     SCENE_ITEMS_CACHE file where possible and parsing only the scenes it
@@ -741,6 +850,8 @@ def _load_local_scene_items(cache_dir, num_workers=8):
         num_workers: Number of threads used to read annotation files
             (reading many small files is faster in parallel, especially
             when they have to be fetched from iCloud first).
+        keep_duplicate_annotations: If False (default), duplicate
+            annotations are dropped (see _drop_listed_annotations).
 
     Returns:
         Dict mapping scene_id to its list of instances (see
@@ -779,10 +890,13 @@ def _load_local_scene_items(cache_dir, num_workers=8):
         with open(cache_path, "w") as f:
             json.dump({scene_id: cached[scene_id] for scene_id in sorted(cached)}, f)
 
-    return {scene_id: cached[scene_id] for scene_id in on_disk}
+    if keep_duplicate_annotations:
+        return {scene_id: cached[scene_id] for scene_id in on_disk}
+    return {scene_id: _drop_listed_annotations(scene_id, cached[scene_id]) for scene_id in on_disk}
 
 
-def _load_scene_items(cache_dir, use_local=True, num_workers=8, hub_scene_archives=None):
+def _load_scene_items(cache_dir, use_local=True, num_workers=8, hub_scene_archives=None,
+                      keep_duplicate_annotations=False):
     """
     Get every scene's item list, from downloaded data if there is any (and
     use_local is True), otherwise straight from the Hub into memory
@@ -797,16 +911,18 @@ def _load_scene_items(cache_dir, use_local=True, num_workers=8, hub_scene_archiv
         hub_scene_archives: When reading from the Hub, only read this many
             scene archives (~1,000 scenes each), e.g. 1 for a quick test.
             None reads all. Ignored for downloaded data.
+        keep_duplicate_annotations: If False (default), duplicate
+            annotations are dropped (see _drop_listed_annotations).
 
     Returns:
         Dict mapping scene_id to its list of instances (see
         _compact_instances).
     """
     if use_local:
-        scenes = _load_local_scene_items(cache_dir, num_workers)
+        scenes = _load_local_scene_items(cache_dir, num_workers, keep_duplicate_annotations)
         if scenes:
             return scenes
-    return _read_scene_items_from_hub(num_workers, hub_scene_archives)
+    return _read_scene_items_from_hub(num_workers, hub_scene_archives, keep_duplicate_annotations)
 
 
 def _items_key(instances):
