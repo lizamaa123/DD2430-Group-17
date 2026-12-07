@@ -41,7 +41,13 @@ builder drop them.
    0.44, so both limits were lowered by 0.1 (to lamp 0.1, other 0.3) to check
    the boundary. Chairs stay at 0.65. **Assumption:** below the limits nothing
    is a duplicate. 45 reviewed chair pairs below 0.65 were all separate (about
-   1,700 such pairs exist).
+   1,700 such pairs exist). The boundary check found 3 duplicates in 35
+   pairs (a lamp at 0.17, decorations at 0.34 and 0.35). Unreviewed below the
+   limits: 45 lamp pairs under 0.1 and 73 other pairs at 0.2–0.3, so probably
+   a few missed duplicates out of about 137k annotations. A missed one only
+   leaves an item's repeat count one too high.
+   **Result:** 304 pairs reviewed, 133 annotations dropped (71 lamps) in 85
+   scenes, and 11 scenes became exact duplicates.
 4. `write_duplicate_annotations.py`: dry run, then write the list. For every
    pair labelled duplicate the later annotation is dropped.
 5. Rerun `delete_duplicate_scenes` (dry run first) in `download_DeepFurniture.py`
