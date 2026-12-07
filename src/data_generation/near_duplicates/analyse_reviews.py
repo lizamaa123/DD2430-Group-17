@@ -1,20 +1,29 @@
 """
-Analyse the hand reviews from review_pairs.py, to choose the thresholds for
-remove_near_duplicates.py (REMOVE_MIN_OVERLAP) and build_deepfurniture_rooms.py
-(GROUP_MIN_OVERLAP).
+Analyse the hand reviews from review_pairs.py, to choose the near-duplicate
+rule for remove_near_duplicates.py (REMOVE_MIN_OVERLAP, MIN_SHARED) and
+build_deepfurniture_rooms.py (GROUP_MIN_OVERLAP, GROUP_MIN_SHARED).
+
+A rule is "item overlap >= t and at least s shared distinct items". The
+shared-items part is there because small rooms reach a high overlap by
+sharing just 2 items (e.g. a door and a lamp), and those were mostly
+different rooms in the review.
 
 Prints / plots:
   1. The id-key hypothesis (see pairs.id_key): how often similar pairs share
      the id key compared with random pairs, and how many scenes share a key.
      Needs no reviews.
   2. Labels per overlap band (table + stacked bar plot, saved as PNG).
-  3. Estimated precision / recall of "overlap >= t" for every threshold t,
-     for "same room" (remove) and "same room or open plan" (same split), with
-     all items and without IGNORE_CATEGORIES. The sample has the same number
-     of pairs per band while the population doesn't, so every reviewed pair
-     is weighted by (pairs in its band) / (reviewed pairs in its band).
-     Recall is relative to all pairs with overlap >= the lowest band (0.4).
-  4. Per label: pair size, overlap, and how often the id key is shared.
+  3. Per rule (every t in THRESHOLDS, every s in MIN_SHARED_OPTIONS):
+     estimated precision / recall for "same room", the estimated number of
+     pairs flagged, and how many rooms random greedy would remove. The sample
+     has the same number of pairs per band while the population doesn't, so
+     every reviewed pair is weighted by (pairs in its band) / (reviewed pairs
+     in its band). Recall is relative to all pairs with overlap >= the lowest
+     reviewed band; bands without any review are left out (printed). A
+     second table for "same room or open plan" is added if any pair was
+     labelled open plan.
+  4. Per label: pair size, shared items, overlap, id key; and labels by the
+     number of shared items.
   5. Optionally, the reviewed pairs with one label, one window at a time.
 
 How to use: label pairs with review_pairs.py, then run this file.
@@ -32,19 +41,17 @@ if REPO_ROOT not in sys.path:
 import matplotlib.pyplot as plt  # noqa: E402
 
 from src.data_generation.near_duplicates import pairs as P  # noqa: E402
+from src.data_generation.near_duplicates.remove_near_duplicates import random_greedy  # noqa: E402
 
 
 # ===========================================================================
 # SETTINGS - change these before running
 # ===========================================================================
 
-# Categories left out in the second overlap definition: rooms of one
-# apartment probably share these, which could make different rooms look alike.
-IGNORE_CATEGORIES = ("Door", "Curtain", "Lamp")
+THRESHOLDS = [round(0.20 + 0.05 * i, 2) for i in range(17)]  # 0.20 .. 1.00
+MIN_SHARED_OPTIONS = (0, 3, 4)  # minimum shared distinct items; 0 = overlap only
 
-THRESHOLDS = [round(0.40 + 0.05 * i, 2) for i in range(13)]  # 0.40 .. 1.00
-
-# Show the reviewed pairs with this label (e.g. "open_plan"), one window at a
+# Show the reviewed pairs with this label (e.g. "different"), one window at a
 # time (close it to see the next). None: show nothing.
 SHOW_LABEL = None
 SHOW_MAX = 10
@@ -100,7 +107,7 @@ def labels_by_band(reviewed):
                         for label in LABEL_ORDER)
         print(f"{band:<9}{cells}{n:>5}")
 
-    figure, axes = plt.subplots(figsize=(9, 5))
+    figure, axes = plt.subplots(figsize=(10, 5))
     bottom = [0.0] * len(counts)
     for label in LABEL_ORDER:
         shares = []
@@ -118,56 +125,73 @@ def labels_by_band(reviewed):
     print(f"Saved the plot to {PLOT_PATH}")
 
 
-def threshold_table(reviewed, band_sizes, overlap_key, positives, name):
+def rule_tables(reviewed, all_pairs, shared_of, positives, name, num_scenes):
     """
-    Section 3 for one overlap definition and one target: weighted precision /
-    recall per threshold.
+    Section 3 for one target: per rule, weighted precision / recall, pairs
+    flagged, and rooms random greedy would remove.
 
     Args:
-        reviewed: Reviewed pairs (dicts with "band", "label" and overlap_key).
-        band_sizes: Dict band name -> number of pairs in the population.
-        overlap_key: Which overlap to threshold ("overlap" or "overlap_ignored").
+        reviewed: Reviewed pairs (dicts with "band", "label", "overlap", "shared").
+        all_pairs: Every pair with overlap >= the lowest band, (overlap, a, b).
+        shared_of: Dict (a, b) -> shared distinct items, for all_pairs.
         positives: Labels that count as positive.
         name: Printed heading.
+        num_scenes: Number of scenes (for "rooms left").
 
     Returns:
         None.
     """
+    band_sizes = Counter(P.band_name(P.band_of(value)) for value, _, _ in all_pairs)
     per_band = Counter(row["band"] for row in reviewed)
     weight = {band: band_sizes[band] / per_band[band] for band in per_band}
+    unreviewed = [band for band in band_sizes if band not in per_band]
+    lowest = min((P.BANDS[P.band_of(row["overlap"])][0] for row in reviewed), default=None)
     total_positive = sum(weight[row["band"]] for row in reviewed if row["label"] in positives)
 
-    print(f"\n{name}")
-    print(f"  estimated positive pairs (overlap >= {P.BANDS[0][0]}): {total_positive:,.0f}")
-    print(f"  {'t':>5} {'precision':>10} {'recall':>8} {'F1':>6} {'pairs >= t':>11}")
-    best = None
-    for threshold in THRESHOLDS:
-        flagged = [row for row in reviewed if row[overlap_key] >= threshold]
-        flagged_weight = sum(weight[row["band"]] for row in flagged)
-        true_weight = sum(weight[row["band"]] for row in flagged if row["label"] in positives)
-        precision = true_weight / flagged_weight if flagged_weight else float("nan")
-        recall = true_weight / total_positive if total_positive else float("nan")
-        f1 = 2 * precision * recall / (precision + recall) if flagged_weight and true_weight else 0.0
-        if best is None or f1 > best[1]:
-            best = (threshold, f1)
-        print(f"  {threshold:>5.2f} {precision:>10.0%} {recall:>8.0%} {f1:>6.2f} {flagged_weight:>11,.0f}")
-    print(f"  best F1 at t = {best[0]:.2f}")
+    print(f"\n[{name}] estimated positive pairs with overlap >= {lowest}: {total_positive:,.0f}")
+    if unreviewed:
+        print(f"  bands without any review are left out: {', '.join(sorted(unreviewed))} "
+              f"({sum(band_sizes[b] for b in unreviewed):,} pairs)")
+    for min_shared in MIN_SHARED_OPTIONS:
+        print(f"\n  rule: overlap >= t and shared items >= {min_shared}")
+        print(f"  {'t':>5} {'precision':>10} {'recall':>8} {'F1':>6} {'pairs flagged':>14} "
+              f"{'rooms removed':>14} {'rooms left':>11}")
+        for threshold in THRESHOLDS:
+            if lowest is not None and threshold < lowest:
+                continue
+            flagged = [row for row in reviewed if row["overlap"] >= threshold and row["shared"] >= min_shared]
+            flagged_weight = sum(weight[row["band"]] for row in flagged)
+            true_weight = sum(weight[row["band"]] for row in flagged if row["label"] in positives)
+            precision = true_weight / flagged_weight if flagged_weight else float("nan")
+            recall = true_weight / total_positive if total_positive else float("nan")
+            f1 = 2 * precision * recall / (precision + recall) if flagged_weight and true_weight else 0.0
+            rule_pairs = [p for p in all_pairs if p[0] >= threshold and shared_of[(p[1], p[2])] >= min_shared]
+            removed = len(random_greedy(P.neighbours(rule_pairs)))
+            print(f"  {threshold:>5.2f} {precision:>10.0%} {recall:>8.0%} {f1:>6.2f} {flagged_weight:>14,.0f} "
+                  f"{removed:>14,} {num_scenes - removed:>11,}")
 
 
 def per_label_summary(reviewed):
-    """Section 4: per label, pair size, overlap and id-key sharing."""
+    """Section 4: per label, pair size, shared items, overlap and id key; labels by shared items."""
     print("\n=== 4. Per label ===")
-    print(f"{'label':<18} {'n':>4} {'median items':>13} {'mean overlap':>13} {'mean w/o ignored':>17} {'same id key':>12}")
+    print(f"{'label':<18} {'n':>4} {'median items':>13} {'median shared':>14} {'mean overlap':>13} {'same id key':>12}")
     for label in LABEL_ORDER:
         rows = [row for row in reviewed if row["label"] == label]
         if not rows:
             continue
         sizes = sorted(row["min_items"] for row in rows)
+        shared = sorted(row["shared"] for row in rows)
         keyed = [row["same_key"] for row in rows if row["same_key"] is not None]
         key_text = f"{sum(keyed) / len(keyed):.0%}" if keyed else "-"
-        print(f"{label:<18} {len(rows):>4} {sizes[len(sizes) // 2]:>13} "
-              f"{sum(r['overlap'] for r in rows) / len(rows):>13.2f} "
-              f"{sum(r['overlap_ignored'] for r in rows) / len(rows):>17.2f} {key_text:>12}")
+        print(f"{label:<18} {len(rows):>4} {sizes[len(sizes) // 2]:>13} {shared[len(shared) // 2]:>14} "
+              f"{sum(r['overlap'] for r in rows) / len(rows):>13.2f} {key_text:>12}")
+
+    print("\nShared distinct items: same room / open plan / different (unweighted counts)")
+    for shared in range(1, 10):
+        rows = [row for row in reviewed if (row["shared"] == shared if shared < 9 else row["shared"] >= 9)]
+        same = sum(row["label"] in P.SAME_ROOM for row in rows)
+        open_plan = sum(row["label"] == "open_plan" for row in rows)
+        print(f"  {str(shared) if shared < 9 else '>=9':>3}: {same:>4} / {open_plan:>3} / {len(rows) - same - open_plan:>4}")
 
 
 def show_examples(scenes, reviewed, label, max_pairs):
@@ -178,8 +202,7 @@ def show_examples(scenes, reviewed, label, max_pairs):
     for number, row in enumerate(rows, start=1):
         figure = plt.figure(figsize=(16, 11))
         draw_pair(figure, scenes, row["scene_a"], row["scene_b"],
-                  f"{label} {number}/{len(rows)}   overlap {row['overlap']:.2f}, "
-                  f"without {', '.join(IGNORE_CATEGORIES)}: {row['overlap_ignored']:.2f}")
+                  f"{label} {number}/{len(rows)}   overlap {row['overlap']:.2f}, {row['shared']} shared items")
         plt.show()
 
 
@@ -192,16 +215,15 @@ def main():
     reviews = P.read_reviews()
     sample = P.load_or_draw_sample(scenes)
     reviewed = []
-    ignored_scenes = P.without_categories(scenes, IGNORE_CATEGORIES)
     for pair in sample:
         label = reviews.get((pair["scene_a"], pair["scene_b"]))
-        if label is None or label == "skip" or pair["scene_a"] not in scenes or pair["scene_b"] not in scenes:
-            continue
         a, b = pair["scene_a"], pair["scene_b"]
+        if label is None or label == "skip" or a not in scenes or b not in scenes:
+            continue
         reviewed.append({
             **pair,
             "label": label,
-            "overlap_ignored": P.overlap(ignored_scenes[a], ignored_scenes[b]),
+            "shared": P.shared_items(scenes[a], scenes[b]),
             "min_items": min(len(scenes[a]), len(scenes[b])),
             "same_key": P.same_id_key(a, b),
         })
@@ -213,12 +235,14 @@ def main():
 
     labels_by_band(reviewed)
 
-    print("\n=== 3. Thresholds (weighted to the whole population of pairs) ===")
-    band_sizes = Counter(P.band_name(P.band_of(value)) for value, _, _ in all_pairs)
-    ignored_text = f"without {', '.join(IGNORE_CATEGORIES)}"
-    for target, positives in (("same room -> remove", P.SAME_ROOM), ("same room or open plan -> same split", P.SAME_SPLIT)):
-        threshold_table(reviewed, band_sizes, "overlap", positives, f"[{target}] overlap of all items")
-        threshold_table(reviewed, band_sizes, "overlap_ignored", positives, f"[{target}] overlap {ignored_text}")
+    print("\n=== 3. Rules (weighted to the whole population of pairs) ===")
+    item_sets = {scene_id: P.item_set(instances) for scene_id, instances in scenes.items()}
+    shared_of = {(a, b): len(item_sets[a] & item_sets[b]) for _, a, b in all_pairs}
+    rule_tables(reviewed, all_pairs, shared_of, P.SAME_ROOM, "same room -> remove", len(scenes))
+    if any(row["label"] == "open_plan" for row in reviewed):
+        rule_tables(reviewed, all_pairs, shared_of, P.SAME_SPLIT, "same room or open plan -> same split", len(scenes))
+    else:
+        print("\nNo pair was labelled open plan, so the grouping rule can be the same as the removal rule.")
 
     per_label_summary(reviewed)
     if SHOW_LABEL:

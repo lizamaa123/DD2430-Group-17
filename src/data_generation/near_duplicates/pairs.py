@@ -45,8 +45,11 @@ NEAR_DUPLICATES_PATH = os.path.join(REPO_ROOT, "src", "data_generation", "deepfu
 # ---------------------------------------------------------------------------
 
 # Overlap bands the review sample is drawn from, PAIRS_PER_BAND each. The last
-# band includes 1.0 (same distinct items, different number of repeats).
-BANDS = [(0.4, 0.5), (0.5, 0.6), (0.6, 0.7), (0.7, 0.8), (0.8, 0.9), (0.9, 1.0)]
+# band includes 1.0 (same distinct items, different number of repeats). The
+# sample started at 0.4; 0.2-0.4 was added after the first review found
+# almost half of the 0.4-0.5 pairs to be the same room. Bands missing from a
+# saved sample are drawn and appended (load_or_draw_sample).
+BANDS = [(0.2, 0.3), (0.3, 0.4), (0.4, 0.5), (0.5, 0.6), (0.6, 0.7), (0.7, 0.8), (0.8, 0.9), (0.9, 1.0)]
 PAIRS_PER_BAND = 25
 SAMPLE_SEED = 42
 
@@ -105,10 +108,16 @@ def overlap(instances_a, instances_b):
     return deepfurniture._item_overlap(item_set(instances_a), item_set(instances_b))
 
 
-def find_pairs(scenes, min_overlap, min_items=MIN_ITEMS, ignore_categories=()):
+def shared_items(instances_a, instances_b):
+    """Number of distinct items two scenes have in common."""
+    return len(item_set(instances_a) & item_set(instances_b))
+
+
+def find_pairs(scenes, min_overlap, min_items=MIN_ITEMS, ignore_categories=(), min_shared=0):
     """
     Every pair of scenes with item overlap >= min_overlap (exact, see
-    download_DeepFurniture._find_similar_pairs).
+    download_DeepFurniture._find_similar_pairs) and at least min_shared
+    distinct items in common.
 
     Args:
         scenes: Dict scene_id -> list of instances.
@@ -116,11 +125,18 @@ def find_pairs(scenes, min_overlap, min_items=MIN_ITEMS, ignore_categories=()):
         min_items: Scenes with fewer items are ignored. With
             ignore_categories, counted after dropping those categories.
         ignore_categories: Categories left out before comparing.
+        min_shared: Minimum number of shared distinct items. Small rooms
+            reach a high overlap by sharing just 2 items (e.g. a door and
+            a lamp), which in the review were mostly different rooms.
 
     Returns:
         List of (overlap, scene_id_a, scene_id_b), scene_id_a < scene_id_b.
     """
-    return deepfurniture._find_similar_pairs(without_categories(scenes, ignore_categories), min_overlap, min_items)
+    scenes = without_categories(scenes, ignore_categories)
+    found = deepfurniture._find_similar_pairs(scenes, min_overlap, min_items)
+    if min_shared:
+        found = [pair for pair in found if shared_items(scenes[pair[1]], scenes[pair[2]]) >= min_shared]
+    return found
 
 
 def neighbours(pairs):
@@ -180,28 +196,30 @@ def same_id_key(scene_a, scene_b):
     return key_a == key_b
 
 
-def draw_sample(scenes, per_band=PAIRS_PER_BAND, seed=SAMPLE_SEED):
+def draw_sample(scenes, band_indices=None, per_band=PAIRS_PER_BAND, seed=SAMPLE_SEED):
     """
-    Draw the pairs to review: per_band random pairs from every band in
-    BANDS, then shuffled so the bands are mixed while reviewing.
+    Draw the pairs to review: per_band random pairs from each band, then
+    shuffled so the bands are mixed while reviewing.
 
     Args:
         scenes: Dict scene_id -> list of instances.
+        band_indices: Indices into BANDS to draw from. None: all.
         per_band: Pairs per band (fewer if a band has fewer).
         seed: Random seed.
 
     Returns:
         List of dicts with "scene_a", "scene_b", "overlap", "band".
     """
+    band_indices = list(range(len(BANDS))) if band_indices is None else sorted(band_indices)
     by_band = defaultdict(list)
-    for value, scene_a, scene_b in find_pairs(scenes, BANDS[0][0]):
+    for value, scene_a, scene_b in find_pairs(scenes, BANDS[band_indices[0]][0]):
         index = band_of(value)
-        if index is not None:
+        if index in band_indices:
             by_band[index].append((value, scene_a, scene_b))
 
     rng = random.Random(seed)
     sample = []
-    for index in range(len(BANDS)):
+    for index in band_indices:
         chosen = rng.sample(by_band[index], k=min(per_band, len(by_band[index])))
         sample += [{"scene_a": a, "scene_b": b, "overlap": value, "band": band_name(index)} for value, a, b in chosen]
     rng.shuffle(sample)
@@ -211,7 +229,9 @@ def draw_sample(scenes, per_band=PAIRS_PER_BAND, seed=SAMPLE_SEED):
 def load_or_draw_sample(scenes, path=SAMPLE_PATH):
     """
     The review sample: read from path if it exists, else drawn and saved
-    there, so it stays the same even if the scene data changes later.
+    there, so it stays the same even if the scene data changes later. Bands
+    of BANDS that the saved sample has no pairs from are drawn and appended
+    (so they come last in the review).
 
     Args:
         scenes: Dict scene_id -> list of instances (only used to draw).
@@ -220,18 +240,24 @@ def load_or_draw_sample(scenes, path=SAMPLE_PATH):
     Returns:
         List of dicts with "scene_a", "scene_b", "overlap" (float), "band".
     """
+    sample = []
     if os.path.exists(path):
         with open(path, newline="") as f:
-            return [{**row, "overlap": float(row["overlap"])} for row in csv.DictReader(f)]
+            sample = [{**row, "overlap": float(row["overlap"])} for row in csv.DictReader(f)]
+    have = {row["band"] for row in sample}
+    missing = [index for index in range(len(BANDS)) if band_name(index) not in have]
+    if not missing:
+        return sample
 
-    sample = draw_sample(scenes)
+    added = draw_sample(scenes, missing, seed=SAMPLE_SEED + len(sample))
+    sample += added
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=["scene_a", "scene_b", "overlap", "band"])
         writer.writeheader()
         for row in sample:
             writer.writerow({**row, "overlap": f"{row['overlap']:.4f}"})
-    print(f"Drew {len(sample)} pairs and saved them to {path}")
+    print(f"Drew {len(added)} pairs from bands {', '.join(band_name(i) for i in missing)} and saved them to {path}")
     return sample
 
 

@@ -96,6 +96,7 @@ SEED = 42
 GROUP_MIN_OVERLAP = None
 GROUP_IGNORE_CATEGORIES = ()  # e.g. ("Door", "Curtain", "Lamp"), as in analyse_reviews.py
 GROUP_MIN_ITEMS = 3  # smaller scenes are never grouped
+GROUP_MIN_SHARED = 0  # minimum shared distinct items to link two scenes; <= MIN_SHARED of the removal
 
 # ===========================================================================
 
@@ -220,7 +221,7 @@ def split_rooms(rooms, train=TRAIN_FRACTION, val=VAL_FRACTION, test=TEST_FRACTIO
     return shuffled
 
 
-def group_split_rooms(rooms, scene_items_path, min_overlap, ignore_categories=(), min_items=3,
+def group_split_rooms(rooms, scene_items_path, min_overlap, ignore_categories=(), min_items=3, min_shared=0,
                       train=TRAIN_FRACTION, val=VAL_FRACTION, test=TEST_FRACTION, seed=SEED):
     """
     Random split that keeps similar scenes together: scenes linked by a
@@ -234,6 +235,7 @@ def group_split_rooms(rooms, scene_items_path, min_overlap, ignore_categories=()
         min_overlap: Item overlap that links two scenes.
         ignore_categories: Categories left out when computing the overlap.
         min_items: Scenes with fewer items are never grouped.
+        min_shared: Minimum shared distinct items to link two scenes.
         train, val, test: Fractions, summing to 1.
         seed: Random seed.
 
@@ -248,7 +250,7 @@ def group_split_rooms(rooms, scene_items_path, min_overlap, ignore_categories=()
     room_ids = {room["room_id"] for room in rooms}
     scenes = {scene_id: _drop_listed_annotations(scene_id, scene_items[scene_id]) for scene_id in sorted(room_ids)}
 
-    linked = P.deepfurniture._connected_groups(P.find_pairs(scenes, min_overlap, min_items, ignore_categories))
+    linked = P.deepfurniture._connected_groups(P.find_pairs(scenes, min_overlap, min_items, ignore_categories, min_shared))
     grouped = {scene_id for group in linked for scene_id in group}
     groups = linked + [[scene_id] for scene_id in sorted(room_ids - grouped)]
     print(f"Grouped split: {len(grouped)} rooms in {len(linked)} groups of similar rooms "
@@ -339,7 +341,8 @@ def main():
     if GROUP_MIN_OVERLAP is None:
         rooms = split_rooms(rooms)
     else:
-        rooms = group_split_rooms(rooms, SCENE_ITEMS_PATH, GROUP_MIN_OVERLAP, GROUP_IGNORE_CATEGORIES, GROUP_MIN_ITEMS)
+        rooms = group_split_rooms(rooms, SCENE_ITEMS_PATH, GROUP_MIN_OVERLAP, GROUP_IGNORE_CATEGORIES, GROUP_MIN_ITEMS,
+                                  GROUP_MIN_SHARED)
 
     os.makedirs(os.path.dirname(OUTPUT_PATH), exist_ok=True)
     with open(OUTPUT_PATH, "w") as f:

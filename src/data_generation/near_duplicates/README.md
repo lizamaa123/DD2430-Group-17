@@ -58,15 +58,22 @@ whose scene is later removed are skipped.
 
 ## Steps
 
-1. `review_pairs.py`: label 150 pairs by hand (25 random pairs from each overlap
-   band 0.4–0.5 … 0.9–1.0, seed 42, shuffled, overlap hidden). The sample is
-   saved once to `data/deepfurniture/near_duplicates/review_sample.csv` and the
-   labels to `hand_reviews.csv`. You can resume.
-2. `analyse_reviews.py`: labels per band (and a plot), estimated precision and
-   recall per threshold (weighted to the real number of pairs per band), with
-   and without doors/curtains/lamps, a per-label summary, and the id-key check.
-   It can also show all pairs with one label.
-3. `remove_near_duplicates.py`: set `REMOVE_MIN_OVERLAP`, dry run, then write
+1. `review_pairs.py`: label pairs by hand, 25 random pairs per overlap band
+   (seed 42, shuffled, overlap hidden). The sample is saved to
+   `data/deepfurniture/near_duplicates/review_sample.csv` and the labels to
+   `hand_reviews.csv`. You can resume.
+   - The first 150 pairs covered 0.4–1.0. Almost half of the 0.4–0.5 pairs
+     were the same room and none were open plan, so 0.2–0.3 and 0.3–0.4 were
+     added (50 more pairs, appended to the sample).
+2. `analyse_reviews.py`: labels per band (and a plot), the id-key check, and a
+   per-label summary. For each rule "overlap ≥ t and ≥ s shared distinct
+   items" it gives estimated precision and recall (weighted to the real
+   number of pairs per band) and how many rooms random greedy would remove.
+   The shared-items condition is there because small rooms reach a high
+   overlap by sharing 2 items: 13 of the first 25 "different" pairs shared
+   exactly 2, against 9 of 121 same-room pairs. It can also show all pairs
+   with one label.
+3. `remove_near_duplicates.py`: set `REMOVE_MIN_OVERLAP` and `MIN_SHARED`, dry run, then write
    `src/data_generation/deepfurniture_near_duplicate_scenes.txt` (tracked; one
    line per removed scene with its kept twin and the overlap).
    - **Random greedy:** scenes in random order (seed 42); a scene is kept
@@ -74,8 +81,9 @@ whose scene is later removed are skipped.
      room decides whether it is kept. It removes only about 4% more than
      keeping the "fewest near duplicates first" (e.g. 2,718 vs 2,609 at 0.7).
    - It prints removed vs kept rooms (size, room type, categories).
-4. `../build_deepfurniture_rooms.py`: set `GROUP_MIN_OVERLAP` (≤ the removal
-   threshold). It writes
+4. `../build_deepfurniture_rooms.py`: set `GROUP_MIN_OVERLAP` and
+   `GROUP_MIN_SHARED` (each ≤ the removal value; with no open-plan pairs they
+   can be equal). It writes
    - `deepfurniture_rooms.json`: all rooms, and
    - `deepfurniture_rooms_no_near_duplicates.json`: the same rooms and splits
      minus the removed ones,

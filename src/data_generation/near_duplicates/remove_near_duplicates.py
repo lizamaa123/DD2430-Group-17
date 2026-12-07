@@ -4,7 +4,8 @@ view, or with a few items swapped) and write them to
 src/data_generation/deepfurniture_near_duplicate_scenes.txt.
 
 Two scenes are near duplicates if their item overlap is at least
-REMOVE_MIN_OVERLAP (chosen with review_pairs.py + analyse_reviews.py).
+REMOVE_MIN_OVERLAP and they share at least MIN_SHARED distinct items (chosen
+with review_pairs.py + analyse_reviews.py).
 Which scene of a near-duplicate set is removed is decided by random greedy:
 go through the scenes in a random order (SEED) and keep a scene unless it is
 a near duplicate of a scene already kept. So:
@@ -47,6 +48,10 @@ from src.data_generation.near_duplicates import pairs as P  # noqa: E402
 # Item overlap at or above which two scenes count as the same room. Must be
 # set (from analyse_reviews.py) before running.
 REMOVE_MIN_OVERLAP = None
+# Minimum number of shared distinct items (0: overlap only). Small rooms reach
+# a high overlap by sharing just 2 items; in the review those were mostly
+# different rooms.
+MIN_SHARED = 0
 # Categories left out when computing the overlap, e.g. ("Door", "Curtain",
 # "Lamp"), if analyse_reviews.py shows that separates the labels better.
 IGNORE_CATEGORIES = ()
@@ -180,7 +185,7 @@ def write_list(removed, path=P.NEAR_DUPLICATES_PATH):
         f.write("# Near-duplicate scenes (same room, another view or a few items swapped).\n")
         f.write("# NOT excluded everywhere: only build_deepfurniture_rooms.py reads this, to write a\n")
         f.write("# rooms file without them. Written by near_duplicates/remove_near_duplicates.py on\n")
-        f.write(f"# {datetime.date.today()} with REMOVE_MIN_OVERLAP={REMOVE_MIN_OVERLAP}, "
+        f.write(f"# {datetime.date.today()} with REMOVE_MIN_OVERLAP={REMOVE_MIN_OVERLAP}, MIN_SHARED={MIN_SHARED}, "
                 f"IGNORE_CATEGORIES={list(IGNORE_CATEGORIES)}, MIN_ITEMS={MIN_ITEMS}, SEED={SEED}.\n")
         f.write("# Format: removed scene_id  # kept=<its near duplicate that is kept> overlap=<item overlap>\n")
         for scene_id in sorted(removed):
@@ -194,10 +199,10 @@ def main():
         raise ValueError("Set REMOVE_MIN_OVERLAP first (see analyse_reviews.py).")
 
     scenes = P.load_scenes()
-    graph = P.neighbours(P.find_pairs(scenes, REMOVE_MIN_OVERLAP, MIN_ITEMS, IGNORE_CATEGORIES))
+    graph = P.neighbours(P.find_pairs(scenes, REMOVE_MIN_OVERLAP, MIN_ITEMS, IGNORE_CATEGORIES, MIN_SHARED))
     removed = random_greedy(graph)
 
-    print(f"Near-duplicate pairs (overlap >= {REMOVE_MIN_OVERLAP}"
+    print(f"Near-duplicate pairs (overlap >= {REMOVE_MIN_OVERLAP}, shared items >= {MIN_SHARED}"
           f"{', without ' + ', '.join(IGNORE_CATEGORIES) if IGNORE_CATEGORIES else ''}): "
           f"{sum(len(others) for others in graph.values()) // 2}, involving {len(graph)} scenes")
     print(f"Random greedy removes {len(removed)} of {len(scenes)} scenes, leaving {len(scenes) - len(removed)}.")
@@ -211,7 +216,8 @@ def main():
         return
     write_list(removed)
     print(f"\nWrote {len(removed)} scenes to {P.NEAR_DUPLICATES_PATH}. "
-          "Now run build_deepfurniture_rooms.py (with GROUP_MIN_OVERLAP <= REMOVE_MIN_OVERLAP).")
+          "Now run build_deepfurniture_rooms.py (with GROUP_MIN_OVERLAP <= REMOVE_MIN_OVERLAP and "
+          "GROUP_MIN_SHARED <= MIN_SHARED).")
 
 
 if __name__ == "__main__":
