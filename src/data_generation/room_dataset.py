@@ -13,12 +13,18 @@ from src.data_generation.item_encoder import load_item_catalog
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 ROOMS_PATH = PROJECT_ROOT / "data" / "synthetic_rooms.json"
-EMBEDDINGS_PATH = PROJECT_ROOT / "data" / "item_embeddings.pt"
-ROOMS_PATH_DF = PROJECT_ROOT / "data" / "deepfurniture_rooms_labeled.json"
-EMBEDDINGS_PATH_DF_CAPTIONS = PROJECT_ROOT / "data" / "item_embeddings_caption_full_Qwen3.5-2B_full_v2.pt"
-EMBEDDINGS_PATH_DF_SHORT = PROJECT_ROOT / "data" / "item_embeddings_short_full_Qwen3.5-2B_full_v2.pt"
+EMBEDDINGS_PATH = PROJECT_ROOT / "data" / "synthetic_item_embeddings.pt"
+ROOMS_PATH_DF = PROJECT_ROOT / "data" / "deepfurniture_rooms.json"
+ROOMS_PATH_DF_NO_DUP = PROJECT_ROOT / "data" / "deepfurniture_rooms_no_near_duplicates.json"
+EMBEDDINGS_PATH_DF_CAPTIONS = PROJECT_ROOT / "data" / "item_embeddings_caption_only_full_Qwen3.5-2B_full_v2.pt"
+EMBEDDINGS_PATH_DF_SHORT = PROJECT_ROOT / "data" / "legacy" / "item_embeddings_short_full_Qwen3.5-2B_full_v2.pt"
 
 EMBED_DIM = 384
+
+
+def _resolve_df_csv(filename: str) -> Path:
+    primary = PROJECT_ROOT / "data" / filename
+    return primary if primary.exists() else PROJECT_ROOT / "data" / "legacy" / filename
 
 
 def load_rooms_as_descriptions(split="test", labeled: bool = True, dataset:str = "synthetic"):
@@ -26,13 +32,16 @@ def load_rooms_as_descriptions(split="test", labeled: bool = True, dataset:str =
     
     if dataset == "df_short":
         rooms_path = ROOMS_PATH_DF
-        csv_path = PROJECT_ROOT / "data" / "df_short.csv"
-    elif dataset == "df_captions":
+        csv_path = _resolve_df_csv("df_short.csv")
+    elif dataset in ("df_full", "df", "deepfurniture", "df_captions"):
         rooms_path = ROOMS_PATH_DF
-        csv_path = PROJECT_ROOT / "data" / "df_captions.csv"
+        csv_path = _resolve_df_csv("df_captions.csv")
+    elif dataset in ("df_no_dup", "df_no_near_duplicates"):
+        rooms_path = ROOMS_PATH_DF_NO_DUP
+        csv_path = _resolve_df_csv("df_captions.csv")
     else:
         rooms_path = ROOMS_PATH
-        csv_path =  PROJECT_ROOT / "data" / "processed_ikea_data.csv"
+        csv_path = PROJECT_ROOT / "data" / "processed_ikea_data.csv"
     
     
     with open(rooms_path, "r") as f:
@@ -75,9 +84,15 @@ class RoomDataset(Dataset):
         if dataset == "df_short":
             rooms_path = ROOMS_PATH_DF
             embeddings_path = EMBEDDINGS_PATH_DF_SHORT
-        elif dataset == "df_captions":
+        elif dataset in ("df_full", "df", "deepfurniture"):
             rooms_path = ROOMS_PATH_DF
             embeddings_path = EMBEDDINGS_PATH_DF_CAPTIONS
+        elif dataset in ("df_no_dup", "df_no_near_duplicates"):
+            rooms_path = ROOMS_PATH_DF_NO_DUP
+            embeddings_path = EMBEDDINGS_PATH_DF_CAPTIONS
+        elif dataset == "df_captions":
+            rooms_path = PROJECT_ROOT / "data" / "legacy" / "deepfurniture_rooms_labeled.json"
+            embeddings_path = PROJECT_ROOT / "data" / "legacy" / "item_embeddings_caption_full_Qwen3.5-2B_full_v2.pt"
         else:
             rooms_path = ROOMS_PATH
             embeddings_path = EMBEDDINGS_PATH

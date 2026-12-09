@@ -175,6 +175,7 @@ class FurnitureEmbeddingPredictor(nn.Module):
         conf_weight=0.2,
         catalog_embeddings: dict[int, torch.Tensor] = None,
         residual_reg: float = 0.1,
+        context_dropout: float = 0.0,
     ):
         """Trains the transformer using in-batch InfoNCE, full-catalog InfoNCE, or cosine loss,
         with Winner-Take-All multi-head training and confidence prediction.
@@ -486,11 +487,24 @@ class FurnitureEmbeddingPredictor(nn.Module):
                     true = x[batch_indices, mask_idx, :]
                     item_ids_batch = batch.get("item_ids")
 
+                    # Optional context item dropout (data augmentation): randomly hide some unmasked context items
+                    if context_dropout > 0.0:
+                        drop = torch.rand(valid_mask.shape, device=self.device) < context_dropout
+                        drop[batch_indices, mask_idx] = False
+                        if labeled_data:
+                            drop[:, 0] = False
+                        candidate_mask = valid_mask & (~drop)
+                        min_required = 2 if labeled_data else 1  # at least 1 furniture item besides mask_idx (and label)
+                        has_context = (candidate_mask.sum(dim=1) - 1) >= min_required
+                        train_valid_mask = torch.where(has_context.unsqueeze(1), candidate_mask, valid_mask)
+                    else:
+                        train_valid_mask = valid_mask
+
                     optimizer.zero_grad()
 
                     # Forward pass returning candidate predictions and confidence logits
                     preds, conf_logits = self.forward(
-                        x, valid_mask, mask_idx, return_confidence=True, item_ids=item_ids_batch
+                        x, train_valid_mask, mask_idx, return_confidence=True, item_ids=item_ids_batch
                     )
                     if self.item_residuals is not None and item_ids_batch is not None:
                         target_ids = item_ids_batch[batch_indices.cpu(), mask_idx.cpu()].to(self.device)
@@ -719,7 +733,11 @@ class TransformerEvaluator:
         if pop_weight > 0.0 and (item_counts is not None or train_rooms is not None):
             if item_counts is None:
                 from collections import Counter
-                item_counts = Counter(iid for room in train_rooms for iid in room)
+                item_counts = Counter(
+                    iid
+                    for r in train_rooms
+                    for iid in (r["item_ids"] if isinstance(r, dict) else r)
+                )
             counts = torch.tensor(
                 [float(item_counts.get(iid, 0)) for iid in self.item_ids],
                 dtype=torch.float32,
@@ -729,23 +747,41 @@ class TransformerEvaluator:
             if max_log > 0:
                 self.pop_bonus = log_counts / max_log
 
-        # Optional item-item co-occurrence prior aligned with self.item_ids
+        # Optional item-item co-occurrence prior aligned with self.item_ids (and per-room_type if labeled)
         self.iic_co_counts = None
+        self.iic_room_co_counts = {}
         self.id_to_catalog_row = {iid: idx for idx, iid in enumerate(self.item_ids)}
         if iic_weight > 0.0 and train_rooms is not None:
             self.iic_co_counts = {}
             for r in train_rooms:
-                items = r["item_ids"] if isinstance(r, dict) else r
+                if isinstance(r, dict):
+                    rt = r["room_type"].replace("_", " ") if r.get("room_type") else None
+                    items = r["item_ids"]
+                else:
+                    rt = None
+                    items = r
+
+                if rt is not None and rt not in self.iic_room_co_counts:
+                    self.iic_room_co_counts[rt] = {}
+
                 for i in range(len(items)):
                     a = items[i]
                     if a not in self.iic_co_counts:
                         self.iic_co_counts[a] = {}
+                    if rt is not None and a not in self.iic_room_co_counts[rt]:
+                        self.iic_room_co_counts[rt][a] = {}
                     for j in range(i + 1, len(items)):
                         b = items[j]
                         if b not in self.iic_co_counts:
                             self.iic_co_counts[b] = {}
                         self.iic_co_counts[a][b] = self.iic_co_counts[a].get(b, 0) + 1
                         self.iic_co_counts[b][a] = self.iic_co_counts[b].get(a, 0) + 1
+                        if rt is not None:
+                            rc = self.iic_room_co_counts[rt]
+                            if b not in rc:
+                                rc[b] = {}
+                            rc[a][b] = rc[a].get(b, 0) + 1
+                            rc[b][a] = rc[b].get(a, 0) + 1
 
     def _get_item_emb(self, item):
         if item in self.id_to_emb:
@@ -785,9 +821,16 @@ class TransformerEvaluator:
             if self.pop_bonus is not None and self.pop_weight > 0.0:
                 head_sims = head_sims + self.pop_weight * self.pop_bonus.unsqueeze(0)
             if self.iic_co_counts is not None and self.iic_weight > 0.0:
+                co_counts = self.iic_co_counts
+                iic_items = room
+                if self.iic_room_co_counts and room and isinstance(room[0], str):
+                    candidate_rt = room[0].replace("_", " ")
+                    if candidate_rt in self.iic_room_co_counts:
+                        co_counts = self.iic_room_co_counts[candidate_rt]
+                        iic_items = room[1:]
                 iic_scores = torch.zeros(len(self.item_ids), dtype=torch.float32)
-                for item in room:
-                    neighbors = self.iic_co_counts.get(item)
+                for item in iic_items:
+                    neighbors = co_counts.get(item)
                     if neighbors:
                         for neighbor_id, cnt in neighbors.items():
                             row_idx = self.id_to_catalog_row.get(neighbor_id)
